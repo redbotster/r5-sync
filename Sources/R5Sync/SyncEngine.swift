@@ -1,0 +1,704 @@
+import Foundation
+import ImageCaptureCore
+import AppKit
+
+struct LogLine: Identifiable {
+    enum Level { case info, ok, warn, error }
+    let id = UUID()
+    let time = Date()
+    let level: Level
+    let text: String
+}
+
+struct SourceStats {
+    var files = 0
+    var bytes: Int64 = 0
+    var newFiles = 0
+    var newBytes: Int64 = 0
+}
+
+struct SyncProgress {
+    var phase = "Downloading"
+    var index = 0
+    var total = 0
+    var currentName = ""
+    var bytesDone: Int64 = 0
+    var bytesTotal: Int64 = 0
+    var started = Date()
+    var copied = 0
+    var skipped = 0
+    var failed = 0
+
+    var fraction: Double { bytesTotal > 0 ? Double(bytesDone) / Double(bytesTotal) : 0 }
+    var bytesPerSecond: Double {
+        let t = Date().timeIntervalSince(started)
+        return t > 1 ? Double(bytesDone) / t : 0
+    }
+    var eta: TimeInterval? {
+        let bps = bytesPerSecond
+        return bps > 0 ? Double(bytesTotal - bytesDone) / bps : nil
+    }
+}
+
+@MainActor
+final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
+    @Published private(set) var sources: [PhotoSource] = []
+    @Published private(set) var stats: [String: SourceStats] = [:]
+    @Published private(set) var scanning = false
+    @Published private(set) var syncing = false
+    @Published private(set) var progress = SyncProgress()
+    @Published private(set) var log: [LogLine] = []
+    @Published var destination: URL {
+        didSet { if persistSettings { Self.defaults.set(destination.path, forKey: "destination") }; rescan() }
+    }
+    @Published var organizeByDate: Bool {
+        didSet { if persistSettings { Self.defaults.set(organizeByDate, forKey: "organizeByDate") }; rescan() }
+    }
+    /// Shared between the GUI app and the `r5sync` CLI.
+    nonisolated(unsafe) static let defaults = UserDefaults(suiteName: "local.r5sync.shared")!
+    /// Set when a Canon camera is on the USB bus but macOS's camera service isn't exposing it.
+    @Published private(set) var diagnosis: String?
+    /// Optional structured event stream (used by the CLI's --json mode).
+    var eventSink: ((_ type: String, _ fields: [String: Any]) -> Void)?
+    private(set) var enumeratedLocalDevices = false
+    private var startedAt = Date()
+    private(set) var lastResult: SyncResult?
+    private(set) var syncRunID = 0
+
+    /// Which shots to sync, by capture date. Applies to the UI and to syncs that don't pass their own range.
+    @Published var rangePreset: RangePreset {
+        didSet { if persistSettings { Self.defaults.set(rangePreset.rawValue, forKey: "rangePreset") }; rescan() }
+    }
+    @Published var customSince: Date { didSet { if rangePreset == .custom { rescan() } } }
+    @Published var customUntil: Date { didSet { if rangePreset == .custom { rescan() } } }
+
+    var activeRange: DateRange {
+        rangePreset == .custom ? DateRange(since: customSince, until: customUntil) : rangePreset.range()
+    }
+
+    /// Optional network-share mirror (e.g. Synology). Runs after every sync when enabled.
+    @Published var nasTarget: NASTarget? {
+        didSet {
+            guard persistSettings else { return }
+            Self.defaults.set(nasTarget?.shareURL.absoluteString, forKey: "nasShareURL")
+            Self.defaults.set(nasTarget?.subpath, forKey: "nasSubpath")
+        }
+    }
+    @Published var nasEnabled: Bool {
+        didSet { if persistSettings { Self.defaults.set(nasEnabled, forKey: "nasEnabled") } }
+    }
+    private(set) var lastMirror: MirrorResult?
+
+    var nasStatusText: String {
+        guard let t = nasTarget else { return "Not set up" }
+        guard let root = t.mountedRoot() else { return "\(t.label) — not mounted (will connect when needed)" }
+        let free = (try? root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+            .volumeAvailableCapacityForImportantUsage
+        return "\(t.label) — connected" + (free.map { ", \(fmtBytes($0)) free" } ?? "")
+    }
+
+    @Published var autoSync: Bool {
+        didSet { if persistSettings { Self.defaults.set(autoSync, forKey: "autoSync") } }
+    }
+
+    /// When false, changing settings affects this run only (CLI one-off overrides).
+    var persistSettings = true
+    private let browser = ICDeviceBrowser()
+    private var cameras: [CameraSource] = []
+    private var cards: [CardSource] = []
+    private var cancelRequested = false
+    private var autoSyncedSources: Set<String> = []
+    private var rescanTask: Task<Void, Never>?
+
+    private static let dayFormat: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; f.locale = Locale(identifier: "en_US_POSIX"); return f
+    }()
+
+    override init() {
+        let d = Self.defaults
+        destination = URL(fileURLWithPath: d.string(forKey: "destination")
+                          ?? (NSHomeDirectory() as NSString).appendingPathComponent("Pictures/R5"))
+        organizeByDate = d.object(forKey: "organizeByDate") as? Bool ?? true
+        autoSync = d.object(forKey: "autoSync") as? Bool ?? false
+        nasTarget = d.string(forKey: "nasShareURL").flatMap(URL.init(string:)).map {
+            NASTarget(shareURL: $0, subpath: d.string(forKey: "nasSubpath") ?? "")
+        }
+        nasEnabled = d.object(forKey: "nasEnabled") as? Bool ?? false
+        rangePreset = RangePreset(rawValue: d.string(forKey: "rangePreset") ?? "") ?? .all
+        customSince = Calendar.current.startOfDay(for: Date().addingTimeInterval(-7 * 86400))
+        customUntil = Date()
+        super.init()
+    }
+
+    func start() {
+        browser.delegate = self
+        let mask = ICDeviceTypeMask.camera.rawValue | ICDeviceLocationTypeMask.local.rawValue
+        browser.browsedDeviceTypeMask = ICDeviceTypeMask(rawValue: mask)!
+        startedAt = Date()
+        browser.start()
+        info("Looking for cameras and memory cards…")
+
+        let ws = NSWorkspace.shared.notificationCenter
+        for n in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
+            ws.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.refreshCards() }
+            }
+        }
+        refreshCards()
+    }
+
+    // MARK: Device discovery
+
+    nonisolated func deviceBrowser(_ browser: ICDeviceBrowser, didAdd device: ICDevice, moreComing: Bool) {
+        MainActor.assumeIsolated {
+            guard let cam = device as? ICCameraDevice,
+                  !cameras.contains(where: { $0.device === cam }) else { return }
+            // Card readers also show up as "cameras"; we read those directly from the mounted volume.
+            if cam.transportType == ICDeviceTransport.transportTypeMassStorage.rawValue { return }
+            let src = CameraSource(device: cam)
+            src.onChange = { [weak self] in Task { @MainActor in self?.sourcesChanged() } }
+            cameras.append(src)
+            info("Camera connected: \(src.displayName). Opening session…")
+            src.open()
+            sourcesChanged()
+        }
+    }
+
+    nonisolated func deviceBrowserDidEnumerateLocalDevices(_ browser: ICDeviceBrowser) {
+        MainActor.assumeIsolated {
+            enumeratedLocalDevices = true
+            updateDiagnosis()
+        }
+    }
+
+    private func updateDiagnosis() {
+        let usb = USBProbe.canonDevicesOnBus()
+        let old = diagnosis
+        // Give the camera service ~15 s (it may be waiting on a permission prompt) before complaining.
+        let settled = Date().timeIntervalSince(startedAt) > 15
+        if !settled {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 16) { [weak self] in self?.updateDiagnosis() }
+        }
+        if !usb.isEmpty && cameras.isEmpty && enumeratedLocalDevices && settled {
+            let speed = usb.contains(where: { $0.highSpeedOnly }) ? " It is also linked at USB 2.0 speed only — try a USB-C 3.x cable / port directly on the Mac." : ""
+            diagnosis = "The camera is on USB but macOS isn't giving this app access to it. 1) Allow R5 Sync under System Settings › Privacy & Security › Files & Folders › Removable Volumes (macOS blocks camera access without it). 2) Turn the camera OFF and ON (or replug it) to clear a stuck session. 3) Make sure the camera's Wi-Fi/Bluetooth is off and EOS Utility / Image Capture / browser tabs aren't using it." + speed
+        } else {
+            diagnosis = nil
+        }
+        if let d = diagnosis, d != old { warn(d) }
+    }
+
+    nonisolated func deviceBrowser(_ browser: ICDeviceBrowser, didRemove device: ICDevice, moreGoing: Bool) {
+        MainActor.assumeIsolated {
+            if let i = cameras.firstIndex(where: { $0.device === device }) {
+                let src = cameras.remove(at: i)
+                autoSyncedSources.remove(src.id)
+                warn("Camera disconnected: \(src.displayName)")
+                sourcesChanged()
+            }
+        }
+    }
+
+    private func refreshCards() {
+        let vols = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil,
+                                                         options: [.skipHiddenVolumes]) ?? []
+        let photoVols = vols.filter { $0.path != "/" && CardSource.isPhotoCard($0) }
+        let old = Set(cards.map(\.volume))
+        for v in photoVols where !old.contains(v) { info("Memory card mounted: \(v.lastPathComponent)") }
+        cards = photoVols.map { v in cards.first(where: { $0.volume == v }) ?? CardSource(volume: v) }
+        sourcesChanged()
+    }
+
+    private func sourcesChanged() {
+        sources = (cameras as [PhotoSource]) + (cards as [PhotoSource])
+        updateDiagnosis()
+        for c in cameras where c.isReady && stats[c.id] == nil {
+            ok("\(c.displayName) is ready")
+        }
+        rescan()
+    }
+
+    // MARK: Planning
+
+    private struct PlanItem { let file: RemoteFile; let target: URL }
+
+    func rescan() {
+        guard !syncing else { return }
+        rescanTask?.cancel()
+        rescanTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 300_000_000)  // debounce bursts of device events
+            guard let self, !Task.isCancelled else { return }
+            self.scanning = true
+            var newStats: [String: SourceStats] = [:]
+            for src in self.sources where src.isReady {
+                do {
+                    let files = try await src.listFiles()
+                    var s = SourceStats()
+                    let range = self.activeRange
+                    for f in files {
+                        s.files += 1; s.bytes += f.size
+                        if range.contains(f.date) && self.plan(f) != nil { s.newFiles += 1; s.newBytes += f.size }
+                    }
+                    newStats[src.id] = s
+                } catch {
+                    self.err("Couldn't read \(src.displayName): \(error.localizedDescription)")
+                }
+            }
+            guard !Task.isCancelled else { return }
+            self.stats = newStats
+            self.scanning = false
+            self.maybeAutoSync()
+        }
+    }
+
+    private func maybeAutoSync() {
+        guard autoSync, !syncing else { return }
+        for src in sources where src.isReady && !autoSyncedSources.contains(src.id) {
+            if let s = stats[src.id], s.newFiles > 0 {
+                autoSyncedSources.insert(src.id)
+                info("Auto-sync: \(s.newFiles) new file(s) on \(src.displayName)")
+                sync()
+                return
+            }
+        }
+    }
+
+    /// Where this file should land, or nil if we already have it.
+    private func plan(_ f: RemoteFile) -> URL? {
+        var folder = destination
+        if organizeByDate {
+            folder.appendPathComponent(f.date.map { Self.dayFormat.string(from: $0) } ?? "Undated")
+        }
+        let fm = FileManager.default
+        let base = (f.name as NSString).deletingPathExtension
+        let ext = (f.name as NSString).pathExtension
+        // Check name, then "name (2)", "name (3)"… — Canon's counter rolls over at 9999,
+        // so two different shots can share a filename.
+        for n in 1...50 {
+            let name = n == 1 ? f.name : "\(base) (\(n))" + (ext.isEmpty ? "" : ".\(ext)")
+            let url = folder.appendingPathComponent(name)
+            guard let attrs = try? fm.attributesOfItem(atPath: url.path) else { return url }  // free slot
+            let size = (attrs[.size] as? NSNumber)?.int64Value ?? -1
+            if size == f.size && size > 0 { return nil }  // already synced
+            if size == 0 { return url }                    // broken earlier import — replace it
+        }
+        return nil
+    }
+
+    // MARK: Sync
+
+    /// Waits until device discovery has settled and every source has been scanned (CLI use).
+    func waitUntilSettled(timeout: TimeInterval) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        let started = Date()
+        while Date() < deadline {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            let elapsed = Date().timeIntervalSince(started)
+            guard enumeratedLocalDevices, elapsed > 2 else { continue }
+            if sources.contains(where: { !$0.isReady }) { continue }
+            if scanning { continue }
+            if sources.allSatisfy({ stats[$0.id] != nil }) { return }
+        }
+    }
+
+    func cancel() { cancelRequested = true; warn("Cancelling after the current file…") }
+
+    func sync(range: DateRange? = nil) {
+        Task { _ = await syncNow(range: range) }
+    }
+
+    /// Runs a full sync and returns the result. Safe to call from the CLI.
+    @discardableResult
+    func syncNow(range: DateRange? = nil) async -> SyncResult {
+        guard !syncing else { return SyncResult(error: "A sync is already running") }
+        syncing = true
+        syncRunID += 1
+        cancelRequested = false
+        var r = await runSync(range: range ?? activeRange)
+        // Mirror to the NAS even after a partial sync, so whatever did arrive is backed up.
+        if nasEnabled, nasTarget != nil, !cancelRequested, r.error == nil || r.copied > 0 {
+            let m = await runMirror()
+            r.nas = m
+        }
+        lastResult = r
+        syncing = false
+        rescan()
+        return r
+    }
+
+    /// Copies the local library to the NAS on its own (the "Copy to NAS now" button / `r5sync nas`).
+    @discardableResult
+    func mirrorNow() async -> MirrorResult {
+        guard !syncing else { return MirrorResult(error: "A sync is already running") }
+        guard nasTarget != nil else { return MirrorResult(error: "No NAS folder set up") }
+        syncing = true
+        syncRunID += 1
+        cancelRequested = false
+        let m = await runMirror()
+        lastResult = SyncResult(error: m.error, nas: m)
+        syncing = false
+        return m
+    }
+
+    private func runMirror() async -> MirrorResult {
+        guard let target = nasTarget else { return MirrorResult(error: "No NAS folder set up") }
+        let fm = FileManager.default
+        info("NAS: connecting to \(target.label)…")
+        let nasDir: URL
+        do { nasDir = try await target.resolveFolder(allowUI: true) } catch {
+            err("NAS: \(error.localizedDescription)")
+            lastMirror = MirrorResult(error: error.localizedDescription); return lastMirror!
+        }
+        guard let lock = SyncLock(dir: nasDir) else {
+            err("NAS: another R5 Sync is already copying to \(target.label)")
+            return MirrorResult(error: "Another copy to this NAS folder is running")
+        }
+        defer { lock.release() }
+
+        // Work out what the NAS is missing (same relative path + same size = already there).
+        let local = destination.standardizedFileURL
+        let work: [(src: URL, dst: URL, rel: String, size: Int64)] = await Task.detached {
+            var out: [(URL, URL, String, Int64)] = []
+            let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey]
+            guard let e = fm.enumerator(at: local, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { return [] }
+            for case let url as URL in e {
+                guard let v = try? url.resourceValues(forKeys: Set(keys)), v.isRegularFile == true else { continue }
+                let size = Int64(v.fileSize ?? 0)
+                guard size > 0 else { continue }
+                let rel = String(url.standardizedFileURL.path.dropFirst(local.path.count + 1))
+                let dst = nasDir.appendingPathComponent(rel)
+                let have = ((try? fm.attributesOfItem(atPath: dst.path))?[.size] as? NSNumber)?.int64Value
+                if have != size { out.append((url, dst, rel, size)) }
+            }
+            return out.sorted { $0.2 < $1.2 }
+        }.value
+
+        var result = MirrorResult()
+        let total = work.reduce(Int64(0)) { $0 + $1.size }
+        if work.isEmpty { ok("NAS: already up to date (\(target.label))"); lastMirror = result; return result }
+        if let free = (try? nasDir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+            .volumeAvailableCapacityForImportantUsage, free > 0, total > free {
+            let msg = "NAS: not enough space (need \(fmtBytes(total)), \(fmtBytes(free)) free)"
+            err(msg); return MirrorResult(error: msg)
+        }
+        progress = SyncProgress(phase: "Copying to NAS", total: work.count, bytesTotal: total)
+        info("NAS: copying \(work.count) file(s), \(fmtBytes(total)) → \(target.label)")
+
+        var consecutive = 0
+        for (i, w) in work.enumerated() {
+            if cancelRequested { warn("NAS: cancelled."); break }
+            if consecutive >= 3 {
+                result.error = "NAS stopped responding (3 files in a row failed). Check the network / that the share is mounted, then run Copy to NAS again."
+                err(result.error!); break
+            }
+            progress.index = i + 1
+            progress.currentName = w.rel
+            var lastErr = ""
+            var good = false
+            for (attempt, delay) in [0, 3, 10].enumerated() {
+                if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000) }
+                do {
+                    try await Task.detached {
+                        try fm.createDirectory(at: w.dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+                        let tmp = w.dst.deletingLastPathComponent().appendingPathComponent(".r5sync-partial-\(UUID().uuidString)")
+                        defer { try? fm.removeItem(at: tmp) }
+                        try fm.copyItem(at: w.src, to: tmp)
+                        let got = ((try? fm.attributesOfItem(atPath: tmp.path))?[.size] as? NSNumber)?.int64Value ?? -1
+                        guard got == w.size else { throw SyncError("size mismatch on NAS (\(got) vs \(w.size))") }
+                        if fm.fileExists(atPath: w.dst.path) { try fm.removeItem(at: w.dst) }
+                        try fm.moveItem(at: tmp, to: w.dst)
+                    }.value
+                    good = true
+                    if attempt > 0 { ok("NAS: \(w.rel) succeeded on retry \(attempt)") }
+                    break
+                } catch { lastErr = error.localizedDescription }
+            }
+            if good { result.copied += 1; result.bytes += w.size; consecutive = 0 }
+            else { result.failed += 1; result.failedFiles.append(w.rel); consecutive += 1; err("NAS: \(w.rel) failed: \(lastErr)") }
+            progress.bytesDone += w.size
+            eventSink?("nas_file", ["index": i + 1, "total": work.count, "name": w.rel, "ok": good])
+        }
+        let summary = "NAS: \(result.copied) copied, \(result.failed) failed (\(fmtBytes(Int64(progress.bytesPerSecond)))/s)"
+        if result.failed > 0 || result.error != nil { warn(summary) } else { ok(summary) }
+        lastMirror = result
+        return result
+    }
+
+    private func runSync(range: DateRange) async -> SyncResult {
+        guard !sources.filter(\.isReady).isEmpty else {
+            err(diagnosis ?? "No camera or memory card found.")
+            return SyncResult(error: diagnosis ?? "No camera or memory card found")
+        }
+        let fm = FileManager.default
+        try? fm.createDirectory(at: destination, withIntermediateDirectories: true)
+        guard let lock = SyncLock(dir: destination) else {
+            err("Another R5 Sync (app or CLI) is already syncing to this folder.")
+            return SyncResult(error: "Another sync is already running for this destination")
+        }
+        defer { lock.release() }
+        let staging = destination.appendingPathComponent(".r5sync-incoming", isDirectory: true)
+        do {
+            try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+        } catch {
+            err("Can't write to \(destination.path): \(error.localizedDescription)")
+            return SyncResult(error: "Can't write to \(destination.path): \(error.localizedDescription)")
+        }
+        let activity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated, .idleSystemSleepDisabled], reason: "Syncing photos")
+        defer { ProcessInfo.processInfo.endActivity(activity); try? fm.removeItem(at: staging) }
+
+        // Build the work list.
+        var items: [PlanItem] = []
+        var reserved = Set<String>()
+        for src in sources where src.isReady {
+            guard let files = try? await src.listFiles() else { continue }
+            for f in files.sorted(by: { ($0.date ?? .distantPast) < ($1.date ?? .distantPast) }) {
+                guard range.contains(f.date), let t = plan(f), !reserved.contains(t.path) else { continue }
+                reserved.insert(t.path)
+                items.append(PlanItem(file: f, target: t))
+            }
+        }
+        progress = SyncProgress(total: items.count, bytesTotal: items.reduce(0) { $0 + $1.file.size })
+        if !range.isAll { info("Date filter: \(range.label)") }
+        // Never fill the disk: keep 5 GB headroom.
+        if let free = (try? destination.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+            .volumeAvailableCapacityForImportantUsage, progress.bytesTotal > free - 5_000_000_000 {
+            let msg = "Not enough space: need \(fmtBytes(progress.bytesTotal)), only \(fmtBytes(free)) free on the destination disk. Narrow the date range or pick a bigger destination."
+            err(msg)
+            return SyncResult(error: msg)
+        }
+        if items.isEmpty { ok("Everything is already synced."); return SyncResult() }
+        info("Syncing \(items.count) file(s), \(fmtBytes(progress.bytesTotal)) → \(destination.path)")
+
+        var failedNames: [String] = []
+        var consecutiveFailures = 0
+        var abortReason: String?
+        for (i, item) in items.enumerated() {
+            if cancelRequested { warn("Cancelled."); break }
+            if consecutiveFailures >= 3 {
+                abortReason = "The camera stopped sending data (3 files in a row failed). Turn the camera OFF and ON, then press Sync again — already-copied files are kept and skipped. A USB 3 cable plugged straight into the Mac, or a card reader, is more reliable."
+                err(abortReason!)
+                break
+            }
+            progress.index = i + 1
+            progress.currentName = item.file.name
+            let good = await copy(item, staging: staging)
+            if good { progress.copied += 1; consecutiveFailures = 0 } else {
+                progress.failed += 1; failedNames.append(item.file.name); consecutiveFailures += 1
+            }
+            progress.bytesDone += item.file.size
+            eventSink?("file", ["index": i + 1, "total": items.count, "name": item.file.name,
+                                "bytes": item.file.size, "ok": good, "path": good ? item.target.path : NSNull(),
+                                "bytes_done": progress.bytesDone, "bytes_total": progress.bytesTotal,
+                                "bytes_per_second": Int64(progress.bytesPerSecond)])
+        }
+
+        let p = progress
+        let mins = Date().timeIntervalSince(p.started) / 60
+        let summary = "Done: \(p.copied) copied, \(p.failed) failed (\(String(format: "%.1f", mins)) min, \(fmtBytes(Int64(p.bytesPerSecond)))/s)"
+        if p.failed > 0 { warn(summary + " — press Sync again to retry failures.") } else { ok(summary) }
+        NSSound(named: p.failed > 0 ? "Basso" : "Glass")?.play()
+        return SyncResult(copied: p.copied, failed: p.failed, failedFiles: failedNames,
+                          bytes: p.bytesDone, seconds: Date().timeIntervalSince(p.started),
+                          error: abortReason, cancelled: cancelRequested)
+    }
+
+    /// Downloads one file to staging, verifies it, then atomically moves it into place.
+    private func copy(_ item: PlanItem, staging: URL) async -> Bool {
+        let fm = FileManager.default
+        let f = item.file
+        let tmpName = UUID().uuidString + "." + (f.name as NSString).pathExtension
+        let delays: [UInt64] = [0, 2, 5, 10]
+        var lastError = "unknown error"
+
+        for (attempt, delay) in delays.enumerated() {
+            if delay > 0 {
+                try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+            }
+            do {
+                let got = try await f.fetch(staging, tmpName)
+                let size = ((try? fm.attributesOfItem(atPath: got.path))?[.size] as? NSNumber)?.int64Value ?? -1
+                guard size > 0, f.size <= 0 || size == f.size else {
+                    try? fm.removeItem(at: got)
+                    throw SyncError("size mismatch (got \(fmtBytes(max(size, 0))), expected \(fmtBytes(f.size)))")
+                }
+                try fm.createDirectory(at: item.target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if fm.fileExists(atPath: item.target.path) { try fm.removeItem(at: item.target) }  // 0-byte leftover
+                try fm.moveItem(at: got, to: item.target)
+                if let d = f.date {
+                    try? fm.setAttributes([.creationDate: d, .modificationDate: d], ofItemAtPath: item.target.path)
+                }
+                if attempt > 0 { ok("\(f.name) succeeded on retry \(attempt)") }
+                return true
+            } catch {
+                lastError = error.localizedDescription
+                if attempt < delays.count - 1 {
+                    warn("\(f.name): \(lastError) — retrying")
+                }
+            }
+        }
+        err("\(f.name) failed: \(lastError)")
+        return false
+    }
+
+    // MARK: Logging
+
+    private func append(_ l: LogLine.Level, _ s: String) {
+        log.append(LogLine(level: l, text: s))
+        if log.count > 500 { log.removeFirst(log.count - 500) }
+        Self.writeLogFile("[\(l)] \(s)")
+        eventSink?("log", ["level": "\(l)", "message": s])
+    }
+
+    nonisolated static let logURL = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Logs/R5Sync.log")
+    private static func writeLogFile(_ line: String) {
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        let data = Data("\(stamp) \(line)\n".utf8)
+        if let h = try? FileHandle(forWritingTo: logURL) {
+            h.seekToEndOfFile(); h.write(data); try? h.close()
+        } else {
+            try? data.write(to: logURL)
+        }
+    }
+    func info(_ s: String) { append(.info, s) }
+    func ok(_ s: String) { append(.ok, s) }
+    func warn(_ s: String) { append(.warn, s) }
+    func err(_ s: String) { append(.error, s) }
+}
+
+func fmtBytes(_ b: Int64) -> String {
+    ByteCountFormatter.string(fromByteCount: b, countStyle: .file)
+}
+
+struct SyncResult {
+    var copied = 0
+    var failed = 0
+    var failedFiles: [String] = []
+    var bytes: Int64 = 0
+    var seconds: TimeInterval = 0
+    var error: String?
+    var cancelled = false
+    var nas: MirrorResult?
+
+    var json: [String: Any] {
+        ["copied": copied, "failed": failed, "failed_files": failedFiles, "bytes": bytes,
+         "seconds": Int(seconds), "cancelled": cancelled, "error": error ?? NSNull(),
+         "ok": error == nil && failed == 0 && !cancelled && (nas.map { $0.error == nil && $0.failed == 0 } ?? true),
+         "nas": nas?.json ?? NSNull()]
+    }
+}
+
+/// Advisory lock so the GUI and CLI never sync into the same folder at once.
+final class SyncLock {
+    private let fd: Int32
+    init?(dir: URL) {
+        let path = dir.appendingPathComponent(".r5sync.lock").path
+        fd = open(path, O_CREAT | O_RDWR, 0o644)
+        guard fd >= 0 else { return nil }
+        if flock(fd, LOCK_EX | LOCK_NB) != 0 { close(fd); return nil }
+    }
+    func release() { flock(fd, LOCK_UN); close(fd) }
+}
+
+// MARK: - JSON views (control API + CLI)
+
+extension SyncEngine {
+    func statusJSON() -> [String: Any] {
+        let srcs: [[String: Any]] = sources.map { s in
+            let st = stats[s.id]
+            return ["id": s.id, "name": s.displayName, "kind": s.kind == .camera ? "camera" : "card",
+                    "ready": s.isReady, "detail": s.detail,
+                    "files": st?.files ?? NSNull(), "bytes": st?.bytes ?? NSNull(),
+                    "new_files": st?.newFiles ?? NSNull(), "new_bytes": st?.newBytes ?? NSNull()]
+        }
+        let settled = enumeratedLocalDevices && Date().timeIntervalSince(startedAt) > 3 && !scanning && sources.allSatisfy { $0.isReady && stats[$0.id] != nil }
+        return ["sources": srcs,
+                "new_files": stats.values.reduce(0) { $0 + $1.newFiles },
+                "new_bytes": stats.values.reduce(Int64(0)) { $0 + $1.newBytes },
+                "destination": destination.path, "organize_by_date": organizeByDate, "auto_sync": autoSync,
+                "range_preset": rangePreset.rawValue, "range": activeRange.json,
+                "nas": ["enabled": nasEnabled, "share_url": nasTarget?.shareURL.absoluteString ?? NSNull(),
+                        "subpath": nasTarget?.subpath ?? "", "mounted_at": nasTarget?.mountedRoot()?.path ?? NSNull(),
+                        "status": nasStatusText, "last_result": lastMirror?.json ?? NSNull()] as [String: Any],
+                "scanning": scanning, "syncing": syncing, "settled": settled,
+                "diagnosis": diagnosis ?? NSNull(), "log_file": SyncEngine.logURL.path]
+    }
+
+    func progressJSON() -> [String: Any] {
+        let p = progress
+        return ["syncing": syncing, "run_id": syncRunID,
+                "index": p.index, "total": p.total, "current_file": p.currentName,
+                "bytes_done": p.bytesDone, "bytes_total": p.bytesTotal,
+                "bytes_per_second": Int64(p.bytesPerSecond), "eta_seconds": p.eta.map { Int($0) } ?? NSNull(),
+                "phase": p.phase, "copied": p.copied, "failed": p.failed,
+                "last_result": lastResult?.json ?? NSNull()]
+    }
+}
+
+// MARK: - Date filtering
+
+struct DateRange {
+    var since: Date?
+    var until: Date?
+    var isAll: Bool { since == nil && until == nil }
+
+    /// Undated files are only included when there's no filter.
+    func contains(_ d: Date?) -> Bool {
+        guard !isAll else { return true }
+        guard let d else { return false }
+        if let since, d < since { return false }
+        if let until, d > until { return false }
+        return true
+    }
+
+    var label: String {
+        let f = DateFormatter(); f.dateStyle = .medium; f.timeStyle = .short
+        switch (since, until) {
+        case (nil, nil): return "all dates"
+        case let (s?, nil): return "since \(f.string(from: s))"
+        case let (nil, u?): return "until \(f.string(from: u))"
+        case let (s?, u?): return "\(f.string(from: s)) – \(f.string(from: u))"
+        }
+    }
+
+    var json: [String: Any] {
+        let f = ISO8601DateFormatter()
+        return ["since": since.map { f.string(from: $0) } ?? NSNull(), "until": until.map { f.string(from: $0) } ?? NSNull()]
+    }
+
+    /// Parses "48h", "7d", "90m", "2026-12-10", or a full ISO-8601 timestamp.
+    static func parseDate(_ s: String, endOfDay: Bool = false) -> Date? {
+        let t = s.trimmingCharacters(in: .whitespaces).lowercased()
+        if let unit = t.last, "mhdw".contains(unit), let n = Double(t.dropLast()) {
+            let mult: Double = ["m": 60, "h": 3600, "d": 86400, "w": 604800][String(unit)]!
+            return Date().addingTimeInterval(-n * mult)
+        }
+        if let d = ISO8601DateFormatter().date(from: s) { return d }
+        let df = DateFormatter(); df.locale = Locale(identifier: "en_US_POSIX"); df.dateFormat = "yyyy-MM-dd"
+        if let d = df.date(from: s) { return endOfDay ? d.addingTimeInterval(86399) : d }
+        return nil
+    }
+}
+
+enum RangePreset: String, CaseIterable, Identifiable {
+    case all, last24h, last48h, last7d, custom
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .all: return "All photos"
+        case .last24h: return "Last 24 hours"
+        case .last48h: return "Last 48 hours"
+        case .last7d: return "Last 7 days"
+        case .custom: return "Custom range…"
+        }
+    }
+    func range() -> DateRange {
+        let now = Date()
+        switch self {
+        case .all, .custom: return DateRange()
+        case .last24h: return DateRange(since: now.addingTimeInterval(-86400))
+        case .last48h: return DateRange(since: now.addingTimeInterval(-2 * 86400))
+        case .last7d: return DateRange(since: now.addingTimeInterval(-7 * 86400))
+        }
+    }
+}
