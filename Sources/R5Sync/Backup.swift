@@ -105,3 +105,69 @@ struct SafeStatus: Equatable {
          "missing": missingCount, "missing_examples": missing, "nas_checked": nasChecked, "summary": headline]
     }
 }
+
+
+extension ChecksumStore {
+    nonisolated(unsafe) private static var computed: [String: String] = [:]
+    private static let computedLock = NSLock()
+
+    /// A hash computed while a file was copied, so it needn't be read back (keyed by the copy's path).
+    static func remember(_ hash: String, for url: URL) {
+        computedLock.lock(); computed[url.standardizedFileURL.path] = hash; computedLock.unlock()
+    }
+    static func take(for url: URL) -> String? {
+        computedLock.lock(); defer { computedLock.unlock() }
+        return computed.removeValue(forKey: url.standardizedFileURL.path)
+    }
+
+    /// Copies `src` to `dst` in 8 MB chunks, reading the next chunk while the previous one is written (so a slow
+    /// card and a network share work at the same time), and returns the SHA-256 of the bytes written.
+    static func copyAndHash(from src: URL, to dst: URL) throws -> String {
+        guard FileManager.default.createFile(atPath: dst.path, contents: nil) else { throw SyncError("Can't create \(dst.lastPathComponent)") }
+        let input = try FileHandle(forReadingFrom: src)
+        let output = try FileHandle(forWritingTo: dst)
+        defer { try? input.close(); try? output.close() }
+        let chunk = 8 << 20
+        // At most 2 chunks in flight. (Created at 0 and signalled: libdispatch traps if a semaphore is freed
+        // below its initial value.)
+        let slots = DispatchSemaphore(value: 0)
+        slots.signal(); slots.signal()
+        let lock = NSLock()
+        var queue: [Data] = []
+        var readError: Error?
+        var finished = false
+        let available = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            while true {
+                slots.wait()
+                do {
+                    let d = try input.read(upToCount: chunk) ?? Data()
+                    lock.lock(); if d.isEmpty { finished = true } else { queue.append(d) }; lock.unlock()
+                    available.signal()
+                    if d.isEmpty { return }
+                } catch {
+                    lock.lock(); readError = error; finished = true; lock.unlock()
+                    available.signal(); return
+                }
+            }
+        }
+        var hasher = SHA256()
+        while true {
+            available.wait()
+            lock.lock()
+            let next = queue.isEmpty ? nil : queue.removeFirst()
+            let done = finished && queue.isEmpty && next == nil
+            let e = readError
+            lock.unlock()
+            if let e { throw e }
+            if let next {
+                hasher.update(data: next)
+                try output.write(contentsOf: next)
+                slots.signal()
+            }
+            if done { break }
+        }
+        try output.synchronize()
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+}

@@ -82,7 +82,8 @@ import CoreImage
         let u = FileManager.default.temporaryDirectory.appendingPathComponent("r5test-\(UUID()).txt")
         try Data("abc".utf8).write(to: u)
         defer { try? FileManager.default.removeItem(at: u) }
-        #expect(try ChecksumStore.sha256(u) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        let h = try ChecksumStore.sha256(u)
+        #expect(h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
     }
     @Test func checksumStorePersists() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("r5lib-\(UUID())", isDirectory: true)
@@ -90,6 +91,21 @@ import CoreImage
         defer { try? FileManager.default.removeItem(at: root) }
         let s = ChecksumStore(root: root); s.set("2026-12-12/A.CR3", "deadbeef"); s.save()
         #expect(ChecksumStore(root: root)["2026-12-12/A.CR3"] == "deadbeef")
+    }
+    @Test func streamedCopyMatchesAndHashes() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("r5copy-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for size in [0, 1, 8 << 20, (8 << 20) + 12345, 21 << 20] {
+            let src = dir.appendingPathComponent("s\(size)"), dst = dir.appendingPathComponent("d\(size)")
+            var bytes = [UInt8](repeating: 0, count: size)
+            for i in 0..<size { bytes[i] = UInt8(truncatingIfNeeded: i &* 31 &+ i >> 9) }
+            try Data(bytes).write(to: src)
+            let h = try ChecksumStore.copyAndHash(from: src, to: dst)
+            let copied = try Data(contentsOf: dst), expected = try ChecksumStore.sha256(src)
+            #expect(copied == Data(bytes))
+            #expect(h == expected)
+        }
     }
     @Test func cloudFolderModeSkipsRAW() {
         let b = ExtraBackup(path: "/tmp/x", mode: .jpegs)

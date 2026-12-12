@@ -798,6 +798,7 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
                 }
                 try fm.createDirectory(at: item.target.deletingLastPathComponent(), withIntermediateDirectories: true)
                 if fm.fileExists(atPath: item.target.path) { try fm.removeItem(at: item.target) }  // 0-byte leftover
+                let precomputed = ChecksumStore.take(for: got)
                 try fm.moveItem(at: got, to: item.target)
                 if let d = f.date {
                     try? fm.setAttributes([.creationDate: d, .modificationDate: d], ofItemAtPath: item.target.path)
@@ -806,7 +807,9 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
                 let root = syncDest.standardizedFileURL
                 let target = item.target.standardizedFileURL
                 let store = checksums(for: root)
-                if let h = try? await Task.detached(operation: { try ChecksumStore.sha256(target) }).value {
+                if let h = precomputed {
+                    store.set(String(target.path.dropFirst(root.path.count + 1)), h)
+                } else if let h = try? await Task.detached(operation: { try ChecksumStore.sha256(target) }).value {
                     store.set(String(target.path.dropFirst(root.path.count + 1)), h)
                 }
                 if attempt > 0 { ok("\(f.name) succeeded on retry \(attempt)") }

@@ -185,7 +185,8 @@ final class CardSource: PhotoSource {
                         try await Task.detached {
                             let dest = dir.appendingPathComponent(filename)
                             try? FileManager.default.removeItem(at: dest)
-                            try FileManager.default.copyItem(at: url, to: dest)
+                            let hash = try ChecksumStore.copyAndHash(from: url, to: dest)
+                            ChecksumStore.remember(hash, for: dest)
                             return dest
                         }.value
                     }))
