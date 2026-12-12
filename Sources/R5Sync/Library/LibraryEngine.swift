@@ -38,6 +38,7 @@ struct AIEditOptions: Codable {
     var maxPixel: Int? = nil           // nil = full resolution output
     var format: OutputFormat = .jpeg
     var quality: Double = 0.9
+    var economy = false                // Message Batches: half price, results in minutes to hours
 }
 
 /// Browsing, curation and post-processing for the synced library. Owns the catalog and runs one job at a time.
@@ -74,7 +75,11 @@ final class LibraryEngine: ObservableObject {
     func setRoot(_ url: URL) {
         guard url.standardizedFileURL != catalog.root.standardizedFileURL else { return }
         catalog = Catalog(root: url)
-        refresh()
+        personMatches = nil
+        Task {
+            await runRefresh()
+            _ = await buildThumbnails(rels: nil)   // only the missing ones (a NAS library's thumbnails live on this Mac)
+        }
     }
 
     /// Re-reads the library folder (new originals, removed files).
@@ -91,9 +96,50 @@ final class LibraryEngine: ObservableObject {
     // MARK: Flags
 
     func setFlag(_ flag: UserFlag, for rels: [String]) {
+        pushUndo(rels)
         for r in rels { catalog.update(r) { $0.flag = flag } }
         catalog.save()
         revision += 1
+    }
+
+    /// Your star rating, 1…5; nil or 0 clears it.
+    func setRating(_ rating: Int?, for rels: [String]) {
+        pushUndo(rels)
+        let v = rating.flatMap { (1...5).contains($0) ? $0 : nil }
+        for r in rels { catalog.update(r) { $0.rating = v } }
+        catalog.save()
+        revision += 1
+    }
+
+    // MARK: Undo (flags and ratings)
+
+    private struct UndoEntry { let rel: String; let flag: UserFlag; let rating: Int? }
+    private var undoStack: [[UndoEntry]] = []
+    private var redoStack: [[UndoEntry]] = []
+    var canUndo: Bool { !undoStack.isEmpty }
+    var canRedo: Bool { !redoStack.isEmpty }
+
+    private func snapshot(_ rels: [String]) -> [UndoEntry] {
+        rels.compactMap { r in catalog[r].map { UndoEntry(rel: r, flag: $0.flag, rating: $0.rating) } }
+    }
+    private func pushUndo(_ rels: [String]) {
+        guard !rels.isEmpty else { return }
+        undoStack.append(snapshot(rels)); redoStack.removeAll()
+        if undoStack.count > 200 { undoStack.removeFirst() }
+    }
+    private func restore(_ entries: [UndoEntry]) {
+        for e in entries { catalog.update(e.rel) { $0.flag = e.flag; $0.rating = e.rating } }
+        catalog.save(); revision += 1
+    }
+    func undo() {
+        guard let last = undoStack.popLast() else { return }
+        redoStack.append(snapshot(last.map(\.rel))); restore(last)
+        say("Undid change to \(last.count) photo\(last.count == 1 ? "" : "s")")
+    }
+    func redo() {
+        guard let last = redoStack.popLast() else { return }
+        undoStack.append(snapshot(last.map(\.rel))); restore(last)
+        say("Redid change to \(last.count) photo\(last.count == 1 ? "" : "s")")
     }
 
     // MARK: After sync
@@ -126,6 +172,7 @@ final class LibraryEngine: ObservableObject {
     }
 
     private func finish(_ summary: String) {
+        if let j = job, Date().timeIntervalSince(j.started) > 20 { Notifier.jobFinished(summary) }
         lastJob = job
         job = nil
         catalog.save()
@@ -133,7 +180,7 @@ final class LibraryEngine: ObservableObject {
         say(summary)
     }
 
-    private func say(_ s: String) {
+    func say(_ s: String) {
         lastMessage = s
         log?.info("Library: " + s)
     }
@@ -328,8 +375,8 @@ final class LibraryEngine: ObservableObject {
 
     /// Claude names each scene from its best frame (one request per shoot, ≈ $0.05).
     func nameScenes(folder: String?) async {
-        guard let auth = ClaudeClient.resolveAuth() else { say("Add a Claude API key in Settings first"); return }
-        let client = ClaudeClient(auth: auth)
+        guard let auth = await ClaudeClient.auth() else { say("Add a Claude API key in Settings first"); return }
+        let client = ClaudeClient(auth: auth, feature: "scenes", model: ClaudeClient.smallModel)
         let folders = catalog.folders.map(\.name).filter { folder == nil || $0 == folder }
         guard begin("scenes", "Naming scenes…", total: folders.count) else { return }
         var names = sceneNames
@@ -373,8 +420,8 @@ final class LibraryEngine: ObservableObject {
 
     /// Claude ranks each burst / near-duplicate group and picks the best of the set.
     func aiCurate(folder: String?) async {
-        guard let auth = ClaudeClient.resolveAuth() else { say("Add a Claude API key in Settings to use AI curation"); return }
-        let client = ClaudeClient(auth: auth)
+        guard let auth = await ClaudeClient.auth() else { say("Add a Claude API key in Settings to use AI curation"); return }
+        let client = ClaudeClient(auth: auth, feature: "curate")
         let root = self.root
         let recs = catalog.records.values.filter { (folder == nil || $0.folder == folder) && !$0.isHidden && $0.groupID != nil }
         let groups = Dictionary(grouping: recs) { "\($0.folder)#\($0.groupID!)" }
@@ -544,7 +591,9 @@ final class LibraryEngine: ObservableObject {
 
     // MARK: AI edits
 
-    func aiEditEstimate(count: Int) -> Double { ClaudeClient.estimateUSD(images: count, pixelsLongEdge: 1568, outputTokensEach: 1500) }
+    func aiEditEstimate(count: Int, economy: Bool = false) -> Double {
+        ClaudeClient.estimateUSD(images: count, pixelsLongEdge: 1568, outputTokensEach: 700, batch: economy)
+    }
 
     nonisolated static let curateSystem = """
     You are a professional photo editor culling a photographer's shoot. You see camera JPEG previews of RAW files. \
@@ -568,7 +617,9 @@ final class LibraryEngine: ObservableObject {
     of the frame with origin at top-left — use {0,0,1,1} for no crop, crop only when it clearly helps or is requested, and \
     keep the original aspect ratio unless asked otherwise. Local adjustments use an automatic subject mask (people and \
     foreground objects): subjectExposure and backgroundExposure EV −2…2, backgroundSaturation −100…100, backgroundBlur \
-    0…100 — use them to make the subject pop against a dark or busy background, not as a substitute for global edits. \
+    0…100, backgroundNoiseReduction 0…100 (clean a noisy dark crowd without softening the subject) — use them to make \
+    the subject pop against a dark or busy background, not as a substitute for global edits. skinSmoothing 0…100 softens \
+    skin on detected faces; keep it subtle (≤ 30) and use it only for close portraits. \
     Lens distortion and vignetting are corrected automatically. The RAW holds about 2 stops more highlight and shadow detail \
     than the preview. Be tasteful and natural; never overcook. Summarize what you changed in one sentence.
     """
@@ -577,7 +628,8 @@ final class LibraryEngine: ObservableObject {
         let num: [String: Any] = ["type": "number"]
         let keys = ["exposure", "temperature", "tint", "contrast", "highlights", "shadows", "whites", "blacks", "vibrance",
                     "saturation", "clarity", "sharpening", "noiseReduction", "vignette", "straighten",
-                    "subjectExposure", "backgroundExposure", "backgroundSaturation", "backgroundBlur"]
+                    "subjectExposure", "backgroundExposure", "backgroundSaturation", "backgroundBlur",
+                    "backgroundNoiseReduction", "skinSmoothing"]
         var props: [String: Any] = Dictionary(uniqueKeysWithValues: keys.map { ($0, num) })
         props["crop"] = ["type": "object", "additionalProperties": false, "required": ["x", "y", "width", "height"],
                          "properties": ["x": num, "y": num, "width": num, "height": num]]
@@ -589,8 +641,8 @@ final class LibraryEngine: ObservableObject {
     func aiEdit(rels allRels: [String], options: AIEditOptions) async {
         let rels = allRels.filter { !Catalog.isVideo($0) }
         guard !rels.isEmpty else { say("AI edits work on photos; trim videos in the viewer"); return }
-        guard let auth = ClaudeClient.resolveAuth() else { say("Add a Claude API key in Settings to use AI edits"); return }
-        let client = ClaudeClient(auth: auth)
+        guard let auth = await ClaudeClient.auth() else { say("Add a Claude API key in Settings to use AI edits"); return }
+        let client = ClaudeClient(auth: auth, feature: "edit")
         let root = self.root
         await buildThumbnails(rels: rels)
         let preset = options.preset.flatMap(AISettings.preset(named:))
@@ -606,7 +658,7 @@ final class LibraryEngine: ObservableObject {
         let costs = AIResults()
         let metas = Dictionary(uniqueKeysWithValues: rels.map { ($0, catalog[$0]?.exposureSummary ?? "") })
         let count = rels.count
-        await forEach(rels, width: 2, name: { $0 }) { rel in
+        @Sendable func request(_ rel: String) throws -> [String: Any] {
             guard let jpg = ClaudeClient.jpeg(from: ThumbnailCache.previewURL(root: root, rel: rel), maxPixel: 1568, quality: 0.85) else {
                 throw SyncError("No preview")
             }
@@ -623,13 +675,13 @@ final class LibraryEngine: ObservableObject {
             var images: [ClaudeClient.ImagePart] = []
             if let refJPEG { images.append(.init(label: "REFERENCE photo (the look to match):", jpeg: refJPEG)) }
             images.append(.init(label: "Photo to edit:", jpeg: jpg))
-            let (json, usage) = try await client.structured(system: system, images: images,
-                                                            prompt: prompt, schema: Self.editSchema, effort: "medium")
-            await costs.cost(usage)
+            return client.structuredBody(system: system, images: images, prompt: prompt, schema: Self.editSchema, effort: "medium")
+        }
+        let model = client.effectiveModel
+        @Sendable func render(_ rel: String, _ json: [String: Any]) async throws {
             let data = try JSONSerialization.data(withJSONObject: json)
             let recipe = try JSONDecoder().decode(EditRecipe.self, from: data).clamped()
             let summary = json["summary"] as? String ?? ""
-
             let src = root.appendingPathComponent(rel)
             let dir = src.deletingLastPathComponent().appendingPathComponent("Edits", isDirectory: true)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -638,17 +690,90 @@ final class LibraryEngine: ObservableObject {
             let img = try Develop.render(src, recipe: recipe, maxPixel: options.maxPixel)
             try Develop.write(img, to: out, format: options.format, quality: options.quality, metadataFrom: src)
             // Recipe sidecar: what was asked, what Claude chose — so the edit can be inspected or re-rendered.
-            let sidecar: [String: Any] = ["original": rel, "instruction": instruction, "model": ClaudeClient.model,
+            let sidecar: [String: Any] = ["original": rel, "instruction": instruction, "model": model,
                                           "preset": options.preset ?? NSNull(), "reference": refRel ?? NSNull(),
                                           "summary": summary, "recipe": (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(recipe))) ?? [:],
+                                          "economy": options.economy,
                                           "created": ISO8601DateFormatter().string(from: Date())]
             let sidecarURL = out.deletingPathExtension().appendingPathExtension("json")
             try JSONSerialization.data(withJSONObject: sidecar, options: [.prettyPrinted, .sortedKeys]).write(to: sidecarURL)
             await made.add(rel, String(out.path.dropFirst(root.path.count + 1)))
         }
+
+        if options.economy {
+            // Half price: send everything as one Message Batch, then render as results arrive.
+            job?.current = "Preparing batch…"
+            var reqs: [(id: String, body: [String: Any])] = []
+            var idToRel: [String: String] = [:]
+            for (n, rel) in rels.enumerated() {
+                if let b = try? request(rel) { reqs.append(("p\(n)", b)); idToRel["p\(n)"] = rel } else { job?.failed += 1 }
+            }
+            let token = cancelToken
+            do {
+                let results = try await client.batch(reqs, progress: { done, total in
+                    await MainActor.run { self.job?.current = "Claude batch: \(done) of \(total) done (checks every 20 s)" }
+                }, isCancelled: { token.cancelled })
+                for (id, r) in results { if case .success(let m) = r { await costs.addUSD(ClaudeClient.usd(ClaudeClient.usage(m, batch: true))) } else { _ = id } }
+                let answers: [(String, Result<[String: Any], SyncError>)] = results.compactMap { id, r in idToRel[id].map { ($0, r) } }
+                await forEach(answers.map { AnswerBox(rel: $0.0, result: $0.1) }, width: 2, name: { $0.rel }) { a in
+                    switch a.result {
+                    case .success(let msg): try await render(a.rel, try ClaudeClient.structuredJSON(msg))
+                    case .failure(let e): throw e
+                    }
+                }
+            } catch {
+                say("AI edit batch failed: \(error.localizedDescription)")
+            }
+        } else {
+            await forEach(rels, width: 2, name: { $0 }) { rel in
+                let obj = try await client.post(try request(rel))
+                await costs.cost(ClaudeClient.usage(obj))
+                try await render(rel, try ClaudeClient.structuredJSON(obj))
+            }
+        }
         for (rel, outRel) in await made.items { catalog.update(rel) { $0.edits.append(outRel) } }
         job?.costUSD = await costs.usd
-        finish(String(format: "AI edited %d photo(s) → Edits/ (≈ $%.2f)", (job?.index ?? 0) - (job?.failed ?? 0), job?.costUSD ?? 0))
+        finish(String(format: "AI edited %d photo(s) → Edits/ (≈ $%.2f%@)", (job?.index ?? 0) - (job?.failed ?? 0), job?.costUSD ?? 0,
+                      options.economy ? ", batch price" : ""))
+    }
+
+    /// Edit settings copied from one photo, ready to paste onto others (⇧⌘C / ⇧⌘V).
+    @Published var copiedRecipe: EditRecipe?
+
+    /// Reads the recipe saved next to an edited copy (Edits/NAME.json).
+    func recipe(forEdit editRel: String) -> EditRecipe? {
+        let url = root.appendingPathComponent(editRel).deletingPathExtension().appendingPathExtension("json")
+        guard let d = try? Data(contentsOf: url),
+              let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+              let r = o["recipe"], let rd = try? JSONSerialization.data(withJSONObject: r) else { return nil }
+        return try? JSONDecoder().decode(EditRecipe.self, from: rd)
+    }
+
+    /// Renders one recipe onto many photos (free, no Claude). Crop and straighten are left out unless asked,
+    /// because they belong to the photo they were made for.
+    func applyRecipe(_ recipe: EditRecipe, to allRels: [String], includeGeometry: Bool = false, source: String? = nil) async {
+        let rels = allRels.filter { !Catalog.isVideo($0) }
+        guard !rels.isEmpty else { return }
+        let r = includeGeometry ? recipe.clamped() : recipe.withoutGeometry.clamped()
+        guard begin("paste", "Applying edit settings to \(rels.count) photo(s)…", total: rels.count) else { return }
+        let root = self.root
+        let made = ResultBox2()
+        await forEach(rels, width: 2, name: { $0 }) { rel in
+            let src = root.appendingPathComponent(rel)
+            let dir = src.deletingLastPathComponent().appendingPathComponent("Edits", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let out = Develop.nextFreeURL(dir: dir, base: src.deletingPathExtension().lastPathComponent, suffix: "edit", ext: "jpg")
+            let img = try Develop.render(src, recipe: r, maxPixel: nil)
+            try Develop.write(img, to: out, format: .jpeg, quality: 0.9, metadataFrom: src)
+            let sidecar: [String: Any] = ["original": rel, "pasted_from": source ?? NSNull(),
+                                          "recipe": (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(r))) ?? [:],
+                                          "created": ISO8601DateFormatter().string(from: Date())]
+            try JSONSerialization.data(withJSONObject: sidecar, options: [.prettyPrinted, .sortedKeys])
+                .write(to: out.deletingPathExtension().appendingPathExtension("json"))
+            await made.add(rel, String(out.path.dropFirst(root.path.count + 1)))
+        }
+        for (rel, outRel) in await made.items { catalog.update(rel) { $0.edits.append(outRel) } }
+        finish("Applied edit settings to \((job?.index ?? 0) - (job?.failed ?? 0)) photo(s) → Edits/ (free)")
     }
 
     /// Re-renders an existing AI edit with a (possibly tweaked) recipe into another new copy.
@@ -706,6 +831,70 @@ final class LibraryEngine: ObservableObject {
         }
     }
 
+    // MARK: People
+
+    /// The photos the person-search is showing (anchor first), or nil.
+    @Published var personMatches: (anchor: String, label: String, rels: [String])?
+
+    /// Indexes faces in thumbnails not seen yet (free, on this Mac).
+    func indexFaces() async -> FaceIndex {
+        var idx = FaceIndex.load(catalog.metaDir)
+        let todo = catalog.records.values.filter { !$0.isVideo && !idx.indexed.contains($0.rel) }.map(\.rel).sorted()
+        guard !todo.isEmpty else { return idx }
+        guard begin("faces", "Finding faces in \(todo.count) photo(s)…", total: todo.count) else { return idx }
+        for (i, rel) in todo.enumerated() {
+            if cancelRequested { break }
+            job?.index = i + 1; job?.current = rel
+            let t = previewURL(rel)
+            let thumb = FileManager.default.fileExists(atPath: t.path) ? t : thumbURL(rel)
+            let found = await Task.detached { FaceIndex.detect(thumbnail: thumb) }.value
+            for f in found {
+                idx.faces.append(.init(rel: rel, box: [f.box.minX, f.box.minY, f.box.width, f.box.height], print: f.print))
+            }
+            idx.indexed.insert(rel)
+            if i % 50 == 49 { idx.save(catalog.metaDir) }
+        }
+        idx.save(catalog.metaDir)
+        finish("Found \(idx.faces.count) faces in \(idx.indexed.count) photos")
+        return idx
+    }
+
+    /// Shows photos of the same person as the largest face in `rel` (or face number `faceIndex`).
+    func findPerson(in rel: String, faceIndex: Int? = nil) async -> [String] {
+        let idx = await indexFaces()
+        let mine = idx.faces.filter { $0.rel == rel }.sorted { $0.box[2] * $0.box[3] > $1.box[2] * $1.box[3] }
+        guard !mine.isEmpty else { say("No face found in \((rel as NSString).lastPathComponent)"); return [] }
+        let face = mine[min(faceIndex ?? 0, mine.count - 1)]
+        var rels = idx.similar(to: face).map(\.rel)
+        rels.removeAll { $0 == rel }; rels.insert(rel, at: 0)
+        let name = idx.names["\(rel)#\(faceIndex ?? 0)"]
+        personMatches = (rel, name ?? "this person", rels)
+        say("\(rels.count) photos look like \(name ?? "this person")")
+        return rels
+    }
+
+    func namePerson(in rel: String, name: String, faceIndex: Int = 0) {
+        var idx = FaceIndex.load(catalog.metaDir)
+        idx.names["\(rel)#\(faceIndex)"] = name
+        idx.save(catalog.metaDir)
+        if personMatches?.anchor == rel { personMatches?.label = name }
+    }
+
+    /// Uploads photos (their newest edit when they have one; RAWs as full-size JPEG) to a Google Photos album.
+    func uploadToGooglePhotos(rels: [String], album: String) async {
+        let g = GooglePhotos.shared
+        guard g.isConfigured, g.signedIn else { say("Set up Google Photos in Settings → Sharing first"); return }
+        guard begin("google-photos", "Uploading \(rels.count) to Google Photos “\(album)”…", total: rels.count) else { return }
+        let files = rels.map { (url: shareURL($0), description: catalog[$0]?.caption) }
+        do {
+            let n = try await g.upload(files, album: album) { [weak self] done, _ in self?.job?.index = done; self?.job?.current = "\(done) uploaded" }
+            finish("Added \(n) photo(s) to the Google Photos album “\(album)”")
+        } catch {
+            job?.failed = rels.count - (job?.index ?? 0)
+            finish("Google Photos upload stopped: \(error.localizedDescription)")
+        }
+    }
+
     /// Copies photos into <NAS>/Albums/<name>/ (edits when they exist). Never deletes anything.
     func copyToNASAlbum(rels: [String], album: String) async {
         guard let target = log?.nasTarget else { say("Set up a NAS on the Import page first"); return }
@@ -759,8 +948,8 @@ final class LibraryEngine: ObservableObject {
     // MARK: AI captions & keywords
 
     func describe(rels: [String]) async {
-        guard let auth = ClaudeClient.resolveAuth() else { say("Add a Claude API key in Settings to use AI captions"); return }
-        let client = ClaudeClient(auth: auth)
+        guard let auth = await ClaudeClient.auth() else { say("Add a Claude API key in Settings to use AI captions"); return }
+        let client = ClaudeClient(auth: auth, feature: "captions", model: ClaudeClient.smallModel)
         let root = self.root
         await buildThumbnails(rels: rels)
         guard begin("describe", "Writing captions & keywords for \(rels.count) photo(s)…", total: rels.count) else { return }
@@ -803,14 +992,16 @@ final class LibraryEngine: ObservableObject {
 
     // MARK: Lightroom / Capture One sidecars
 
-    /// Writes XMP sidecars (name.xmp) with star ratings: best 5, pick 4, keep 3, similar 2, hidden = rejected (−1).
+    /// Writes XMP sidecars (name.xmp) with star ratings: your own stars if set, otherwise best 5, pick 4, keep 3,
+    /// similar 2; hidden = rejected (−1).
     func writeXMP(folder: String?) async {
         let recs = catalog.records.values.filter { folder == nil || $0.folder == folder }
         guard begin("xmp", "Writing ratings to \(recs.count) XMP sidecar(s)…", total: recs.count) else { return }
         let root = self.root
         await forEach(Array(recs), width: 4, name: \.rel) { r in
             let rating: Int
-            if r.isHidden { rating = -1 } else if r.isBest { rating = 5 } else if r.isPick { rating = 4 }
+            if r.isHidden { rating = -1 } else if let mine = r.rating { rating = mine }
+            else if r.isBest { rating = 5 } else if r.isPick { rating = 4 }
             else if r.auto == .similar { rating = 2 } else { rating = 3 }
             let label = r.isBest ? "Green" : (r.isHidden ? "Red" : "")
             func esc(_ t: String) -> String {
@@ -841,7 +1032,7 @@ final class LibraryEngine: ObservableObject {
 
     func recordJSON(_ r: PhotoRecord) -> [String: Any] {
         var j: [String: Any] = ["path": r.rel, "name": r.name, "folder": r.folder, "size": r.size,
-                                "flag": r.flag.rawValue, "hidden": r.isHidden, "pick": r.isPick, "best": r.isBest,
+                                "flag": r.flag.rawValue, "rating": r.rating ?? 0, "hidden": r.isHidden, "pick": r.isPick, "best": r.isBest,
                                 "edits": r.edits, "exports": r.exports,
                                 "thumbnail": ThumbnailCache.exists(root: root, rel: r.rel) ? thumbURL(r.rel).path : NSNull()]
         if let d = r.captureDate { j["captured"] = ISO8601DateFormatter().string(from: d) }
@@ -899,11 +1090,13 @@ actor ResultBox2 {
 }
 actor AIResults {
     private var dict: [String: AIReview] = [:]
-    private var tokensIn = 0, tokensOut = 0
+    private var total = 0.0
     func add(_ rel: String, _ r: AIReview, keep: Bool) { dict[rel] = r }
-    func cost(_ u: ClaudeClient.Usage) { tokensIn += u.inputTokens; tokensOut += u.outputTokens }
+    func cost(_ u: ClaudeClient.Usage) { total += ClaudeClient.usd(u) }
+    func addUSD(_ v: Double) { total += v }
     var reviews: [String: AIReview] { dict }
-    var usd: Double { ClaudeClient.usd(.init(inputTokens: tokensIn, outputTokens: tokensOut)) }
+    var usd: Double { total }
 }
 
 final class CancelToken: @unchecked Sendable { var cancelled = false }
+struct AnswerBox: @unchecked Sendable { let rel: String; let result: Result<[String: Any], SyncError> }

@@ -44,6 +44,7 @@ final class Navigator: ObservableObject {
     @Published var showAssistant = false
     @Published var showShortcuts = false
     @Published var jumpToSection: String?
+    @Published var compare: [String]?
     @Published var query = ""
 
     private var back: [Place] = []
@@ -137,6 +138,11 @@ struct Sidebar: View {
     @EnvironmentObject var library: LibraryEngine
     @EnvironmentObject var nav: Navigator
 
+    private var nasRoot: URL? {
+        engine.nasTarget.flatMap { t in t.mountedRoot().map { t.subpath.isEmpty ? $0 : $0.appendingPathComponent(t.subpath, isDirectory: true) } }
+    }
+    private var onNAS: Bool { library.catalog.root.standardizedFileURL != engine.destination.standardizedFileURL }
+
     private var newFiles: Int { engine.stats.values.reduce(0) { $0 + $1.newFiles } }
 
     private func count(_ f: LibraryFilter) -> Int {
@@ -158,13 +164,28 @@ struct Sidebar: View {
                 .badge(engine.syncing ? 0 : newFiles)
                 .tag(Navigator.Place.importer)
             }
-            Section("Library") {
+            Section {
                 row(.all, "All Photos", "photo.on.rectangle")
                 row(.best, "Best of Set", "crown")
                 row(.picks, "Picks", "star")
                 row(.edited, "Edited", "wand.and.stars")
                 if count(.videos) > 0 { row(.videos, "Videos", "video") }
                 row(.hidden, "Hidden", "eye.slash")
+            } header: {
+                HStack {
+                    Text(onNAS ? "Library on NAS" : "Library")
+                    Spacer()
+                    if let nasRoot {
+                        Menu {
+                            Button("This Mac (\(engine.destination.lastPathComponent))") { library.setRoot(engine.destination) }
+                                .disabled(!onNAS)
+                            Button("NAS (\(nasRoot.lastPathComponent)): everything backed up, including older shoots") { library.setRoot(nasRoot) }
+                                .disabled(onNAS)
+                        } label: { Image(systemName: onNAS ? "externaldrive.connected.to.line.below.fill" : "laptopcomputer") }
+                        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+                        .help("Browse the library on this Mac or on the NAS. Thumbnails for the NAS are kept on this Mac.")
+                    }
+                }
             }
             Section("Shoots") {
                 ForEach(library.catalog.folders, id: \.name) { f in
@@ -219,8 +240,34 @@ struct Sidebar: View {
 
 struct NavigationCommands: Commands {
     @ObservedObject var nav: Navigator
+    let library: LibraryEngine
 
     var body: some Commands {
+        // ⌘Z undoes flag and rating changes, except while typing (then it's normal text undo).
+        CommandGroup(replacing: .undoRedo) {
+            Button("Undo") {
+                if NSApp.keyWindow?.firstResponder is NSText { NSApp.sendAction(Selector(("undo:")), to: nil, from: nil) }
+                else { library.undo() }
+            }.keyboardShortcut("z")
+            Button("Redo") {
+                if NSApp.keyWindow?.firstResponder is NSText { NSApp.sendAction(Selector(("redo:")), to: nil, from: nil) }
+                else { library.redo() }
+            }.keyboardShortcut("z", modifiers: [.command, .shift])
+        }
+        CommandGroup(after: .pasteboard) {
+            Divider()
+            Button("Copy Edit Settings") {
+                if let v = nav.viewer, let e = library.catalog[v]?.edits.last, let r = library.recipe(forEdit: e) {
+                    library.copiedRecipe = r; library.say("Edit settings copied from \(URL(fileURLWithPath: e).lastPathComponent)")
+                } else { library.say("Open an edited photo to copy its settings") }
+            }.keyboardShortcut("c", modifiers: [.command, .shift])
+            Button("Paste Edit Settings") {
+                guard let r = library.copiedRecipe else { return }
+                let targets = nav.viewer.map { [$0] } ?? Array(nav.selection)
+                guard !targets.isEmpty else { library.say("Select photos to paste onto"); return }
+                Task { await library.applyRecipe(r, to: targets) }
+            }.keyboardShortcut("v", modifiers: [.command, .shift]).disabled(library.copiedRecipe == nil)
+        }
         CommandMenu("Go") {
             Button("Import") { nav.place = .importer }.keyboardShortcut("1")
             Button("All Photos") { nav.place = .collection(.all) }.keyboardShortcut("2")
@@ -357,10 +404,16 @@ struct ShortcutsSheet: View {
         ("Anywhere", [("⌘K", "Jump to a shoot, collection, photo or action"), ("⌘1 … ⌘6", "Import, All Photos, Best, Picks, Edited, Hidden"),
                       ("⌘[  ⌘]", "Back / forward"), ("⌘J", "Ask Claude"), ("⌘F", "Search"), ("⌘,", "Settings")]),
         ("Grid", [("Arrows", "Move selection (⇧ to extend)"), ("Return / Space / double-click", "Open"), ("P  X  U", "Pick, hide, back to automatic"),
+                  ("1 … 5,  0", "Star rating, clear rating"), ("C", "Compare the 2–4 selected photos"), ("S", "Expand / collapse a burst stack"),
+                  ("⌘Z  ⇧⌘Z", "Undo / redo flags and ratings"),
                   ("+  −", "Bigger / smaller thumbnails"), ("⌘-click, ⇧-click", "Multi-select"), ("Esc", "Clear selection")]),
-        ("Viewer", [("← →  or  ↑ ↓", "Previous / next photo"), ("P  X", "Pick or hide, then next"), ("U", "Back to automatic"), ("E", "AI edit"),
-                    ("Esc / Space", "Back to the grid"), ("+  −  0  1  Z", "Zoom in, out, fit, actual pixels, toggle"),
+        ("Viewer", [("← →  or  ↑ ↓", "Previous / next photo"), ("P  X", "Pick or hide, then next"), ("U", "Back to automatic"),
+                    ("1 … 5,  0", "Star rating, clear rating"), ("E", "AI edit"),
+                    ("\\ (hold)", "Before: show the original while viewing an edit"), ("Y", "Before / after side by side"),
+                    ("Esc / Space", "Back to the grid"), ("+  −  Z", "Zoom in, out, toggle fit / actual pixels"),
                     ("Pinch, ⌘/⌥-scroll, double-click", "Zoom with the mouse"), ("Drag", "Pan when zoomed")]),
+        ("Compare", [("← →  Tab", "Move focus"), ("P  X  U  1–5", "Flag or rate the focused photo"), ("+  −  Z", "Zoom all together"),
+                     ("Return", "Open the focused photo"), ("Esc / C", "Back to the grid")]),
     ]
 
     var body: some View {

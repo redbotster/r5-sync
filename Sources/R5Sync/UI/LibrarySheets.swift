@@ -13,6 +13,10 @@ struct PhotoViewer: View {
     @State private var rendering = false
     @State private var showEdit = false
     @StateObject private var zoom = ZoomState()
+    @StateObject private var zoomBefore = ZoomState()
+    @State private var link = ZoomLink()
+    @State private var peek = false            // holding \ shows the original
+    @State private var split = false           // Y: before | after
 
     init(rels: [String], current: String) {
         self.rels = rels
@@ -31,7 +35,21 @@ struct PhotoViewer: View {
                         VideoClipView(url: library.originalURL(current), rel: current)
                     } else if let showing {
                         let u = library.root.appendingPathComponent(showing)
-                        ZoomableImage(previewURL: u, fullURL: u, state: zoom)
+                        let before = ZoomableImage(previewURL: library.previewURL(current), fullURL: library.originalURL(current),
+                                                   state: zoomBefore, link: link)
+                        let after = ZoomableImage(previewURL: u, fullURL: u, state: zoom, link: link)
+                        if split {
+                            HStack(spacing: 2) {
+                                before.overlay(alignment: .topLeading) { tag("Before") }
+                                after.overlay(alignment: .topLeading) { tag("After") }
+                            }
+                        } else {
+                            ZStack {
+                                before.opacity(peek ? 1 : 0)
+                                after.opacity(peek ? 0 : 1)
+                            }
+                            .overlay(alignment: .topLeading) { tag(peek ? "Before (original)" : "After — hold \\ for before, Y for side by side") }
+                        }
                     } else {
                         ZoomableImage(previewURL: library.previewURL(current), fullURL: library.originalURL(current), state: zoom)
                     }
@@ -54,8 +72,19 @@ struct PhotoViewer: View {
                 Button { nav.viewer = nil } label: { Label("Grid", systemImage: "square.grid.2x2") }.help("Back to the grid (Esc)")
             }
         }
-        .task(id: current) { try? ThumbnailCache.build(root: library.root, rel: current); showing = nil; recipe = nil }
+        .task(id: current) {
+            try? ThumbnailCache.build(root: library.root, rel: current)
+            // Open edited photos on their newest edit, so before/after is one key away.
+            showing = library.catalog[current]?.edits.last(where: { !Catalog.isVideo($0) })
+            recipe = showing.flatMap(loadRecipe)
+            peek = false
+        }
         .sheet(isPresented: $showEdit) { AIEditSheet(targets: [current]) }
+    }
+
+    private func tag(_ t: String) -> some View {
+        Text(t).font(.caption.weight(.semibold)).foregroundStyle(.white)
+            .padding(.horizontal, 8).padding(.vertical, 4).background(.black.opacity(0.6), in: Capsule()).padding(10)
     }
 
     private func step(_ d: Int) {
@@ -70,10 +99,15 @@ struct PhotoViewer: View {
     /// except while typing in a text field.
     private func installKeys() {
         guard keyMonitor == nil else { return }
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { e in
             if NSApp.keyWindow?.firstResponder is NSText { return e }       // typing (search, prompts)
             if NSApp.keyWindow?.attachedSheet != nil { return e }           // a sheet is open
             if e.modifierFlags.contains(.command) { return e }              // leave menu shortcuts alone
+            if e.charactersIgnoringModifiers == "\\" {                       // hold \ = before
+                peek = e.type == .keyDown && showing != nil
+                return nil
+            }
+            if e.type == .keyUp { return e }
             switch e.keyCode {
             case 123, 126: step(-1); return nil                             // ← ↑
             case 124, 125: step(1); return nil                              // → ↓
@@ -85,10 +119,12 @@ struct PhotoViewer: View {
             case "p": library.setFlag(.pick, for: [current]); step(1)
             case "x": library.setFlag(.hidden, for: [current]); step(1)
             case "u": library.setFlag(.none, for: [current])
+            case "0": library.setRating(nil, for: [current])
+            case let c? where ["1", "2", "3", "4", "5"].contains(c): library.setRating(Int(c), for: [current])
+            case "y": if showing != nil { split.toggle() } else { library.say("Pick an edited version to compare before / after") }
             case "+", "=": zoom.zoomIn()
             case "-", "_": zoom.zoomOut()
-            case "0": zoom.fit()
-            case "1": zoom.actualPixels()
+            case "f": zoom.fit()
             case "z": zoom.toggle()
             case "e": showEdit = true
             default: return e
@@ -130,6 +166,7 @@ struct PhotoViewer: View {
                     if let e = r.exposureSummary { Text(e).font(.callout) }
                     if let l = r.lens { Text(l).font(.caption).foregroundStyle(.secondary) }
 
+                    StarsView(rating: r.rating ?? 0, size: .title3) { library.setRating($0, for: [current]) }
                     HStack {
                         flagButton("Pick", "star.fill", .pick, r)
                         flagButton("Hide", "eye.slash", .hidden, r)
@@ -157,9 +194,8 @@ struct PhotoViewer: View {
                         Button("Show in Finder") {
                             NSWorkspace.shared.activateFileViewerSelecting([showing.map { library.root.appendingPathComponent($0) } ?? library.originalURL(current)])
                         }
-                        Button("Open in Preview") {
-                            NSWorkspace.shared.open(showing.map { library.root.appendingPathComponent($0) } ?? library.originalURL(current))
-                        }
+                        OpenWithMenu(url: showing.map { library.root.appendingPathComponent($0) } ?? library.originalURL(current))
+                            .fixedSize()
                     }
                 }
                 Button("Keyboard shortcuts  ⌘/") { nav.showShortcuts = true }.buttonStyle(.link).font(.caption)
@@ -211,7 +247,24 @@ struct PhotoViewer: View {
                 slider("Clarity", \.clarity, 0...100, 1)
                 slider("Noise reduction", \.noiseReduction, 0...100, 1)
                 slider("Vignette", \.vignette, 0...100, 1)
+                slider("Sharpening", \.sharpening, 0...100, 1)
+                Text("Subject and background").font(.caption.weight(.semibold)).padding(.top, 4)
+                slider("Subject exp.", \.subjectExposure, -2...2, 0.05)
+                slider("Backgr. exp.", \.backgroundExposure, -2...2, 0.05)
+                slider("Backgr. sat.", \.backgroundSaturation, -100...100, 1)
+                slider("Backgr. noise", \.backgroundNoiseReduction, 0...100, 1)
+                slider("Backgr. blur", \.backgroundBlur, 0...100, 1)
+                slider("Skin smoothing", \.skinSmoothing, 0...100, 1)
                 HStack {
+                    slider("Straighten", \.straighten, -15...15, 0.1)
+                    Button("Level") {
+                        if let a = Develop.levelAngle(library.previewURL(current)) { recipe?.straighten = a }
+                        else { library.say("No clear horizon found") }
+                    }.controlSize(.small).help("Detect the horizon and level it")
+                }
+                HStack {
+                    Button("Copy settings") { library.copiedRecipe = recipe; library.say("Edit settings copied. Select photos and press ⇧⌘V.") }
+                        .help("Copy these settings to paste onto other photos (⇧⌘C)")
                     Spacer()
                     if rendering { ProgressView().controlSize(.small) }
                     Button("Render as new copy") { renderRecipe() }.disabled(rendering)
@@ -263,6 +316,7 @@ struct AIEditSheet: View {
     @State private var fullRes = true
     @State private var format: OutputFormat = .jpeg
     @State private var savePresetName = ""
+    @State private var economy = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -282,6 +336,8 @@ struct AIEditSheet: View {
                 if targets.count == 1 { Button("Use this photo") { reference = targets[0] } }
             }
             if targets.count > 1 { Toggle("Keep a consistent look across the batch", isOn: $consistent) }
+            Toggle("Economy: half price, results in minutes to an hour (Message Batches)", isOn: $economy)
+                .help("Sends all photos as one batch. Good for big sets you don't need right away.")
             HStack {
                 Toggle("Full resolution", isOn: $fullRes)
                 Picker("Format", selection: $format) { Text("JPEG").tag(OutputFormat.jpeg); Text("HEIC").tag(OutputFormat.heic) }.frame(width: 180)
@@ -298,7 +354,12 @@ struct AIEditSheet: View {
                 if !ClaudeClient.isConfigured {
                     Label("Add a Claude API key in Settings (⌘,)", systemImage: "key").foregroundStyle(.orange)
                 } else {
-                    Text(String(format: "≈ $%.2f with %@", library.aiEditEstimate(count: targets.count), ClaudeClient.model)).foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(String(format: "≈ $%.2f with %@", library.aiEditEstimate(count: targets.count, economy: economy), ClaudeClient.model))
+                        Text(String(format: "This month: $%.2f%@", Spend.thisMonth,
+                                    Spend.monthlyLimit > 0 ? String(format: " of $%.0f limit", Spend.monthlyLimit) : ""))
+                            .font(.caption)
+                    }.foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
@@ -310,6 +371,7 @@ struct AIEditSheet: View {
                     o.consistentLook = consistent
                     o.maxPixel = fullRes ? nil : 2048
                     o.format = format
+                    o.economy = economy
                     let t = targets
                     Task { await library.aiEdit(rels: t, options: o) }
                     dismiss()
@@ -467,6 +529,8 @@ struct AISettingsView: View {
     @State private var curatePrompt = AISettings.prompt("curate", default: LibraryEngine.curateSystem)
     @State private var assistantPrompt = AISettings.prompt("assistant", default: LibraryAssistant.defaultSystem)
     @State private var presets = AISettings.customPresets
+    @State private var smallModel = ClaudeClient.smallModel
+    @State private var limit = Spend.monthlyLimit
 
     var body: some View {
         TabView {
@@ -487,6 +551,35 @@ struct AISettingsView: View {
                         ForEach(ClaudeClient.models, id: \.0) { Text($0.1).tag($0.0) }
                     }
                     .onChange(of: model) { SyncEngine.defaults.set(model, forKey: "aiModel") }
+                    Picker("Captions & scene names", selection: $smallModel) {
+                        ForEach(ClaudeClient.models, id: \.0) { Text($0.1).tag($0.0) }
+                    }
+                    .onChange(of: smallModel) { SyncEngine.defaults.set(smallModel, forKey: "aiSmallModel") }
+                }
+                Section("Spending") {
+                    LabeledContent("This month", value: String(format: "$%.2f", Spend.thisMonth))
+                    let months = Spend.ledger.sorted { $0.key > $1.key }.prefix(6)
+                    ForEach(Array(months), id: \.key) { month, features in
+                        LabeledContent(month) {
+                            Text(features.sorted { $0.value > $1.value }
+                                    .map { String(format: "%@ $%.2f", $0.key, $0.value) }.joined(separator: " · "))
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    HStack {
+                        Text("Monthly limit")
+                        TextField("none", value: $limit, format: .currency(code: "USD")).frame(width: 100)
+                            .onSubmit { Spend.monthlyLimit = limit }
+                        Button("Set") { Spend.monthlyLimit = limit }
+                        Text("0 = no limit. AI actions stop when it's reached.").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Section("App") {
+                    Toggle("Show R5 Sync in the menu bar (keeps running when the window is closed)",
+                           isOn: Binding(get: { SyncEngine.defaults.object(forKey: "menuBar") as? Bool ?? true },
+                                         set: { SyncEngine.defaults.set($0, forKey: "menuBar") }))
+                    Toggle("Notify me when imports, backups and long jobs finish",
+                           isOn: Binding(get: { Notifier.enabled }, set: { Notifier.enabled = $0 }))
                 }
                 Section("After every sync") {
                     Toggle("Build thumbnails", isOn: $library.autoThumbnails)
@@ -496,6 +589,9 @@ struct AISettingsView: View {
             }
             .formStyle(.grouped)
             .tabItem { Label("General", systemImage: "gearshape") }
+
+            GooglePhotosSettings()
+                .tabItem { Label("Sharing", systemImage: "square.and.arrow.up.on.square") }
 
             Form {
                 Section("Your style (added to every AI request)") {
@@ -603,5 +699,59 @@ struct VideoClipView: NSViewRepresentable {
                 Task { @MainActor in await self.parent.library.trimVideo(rel: self.parent.rel, start: start, end: end) }
             }
         }
+    }
+}
+
+
+struct GooglePhotosSettings: View {
+    @ObservedObject private var g = GooglePhotos.shared
+    @State private var clientID = GooglePhotos.shared.clientID
+    @State private var secret = GooglePhotos.shared.clientSecret
+    @State private var error: String?
+    @State private var working = false
+
+    var body: some View {
+        Form {
+            Section("Google Photos") {
+                Text("R5 Sync can upload picks and edits to Google Photos albums. Google requires your own (free) OAuth client:")
+                    .font(.callout)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("1. In console.cloud.google.com, create a project and enable the **Photos Library API**.")
+                    Text("2. OAuth consent screen: External, add yourself as a test user.")
+                    Text("3. Credentials → Create credentials → OAuth client ID → **Desktop app**.")
+                    Text("4. Paste the client ID and secret below, then Sign in.")
+                }.font(.caption).foregroundStyle(.secondary)
+                TextField("Client ID", text: $clientID)
+                SecureField("Client secret", text: $secret)
+                HStack {
+                    if g.signedIn {
+                        Label("Signed in", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                        Spacer()
+                        Button("Sign out") { g.signOut() }
+                    } else {
+                        Spacer()
+                        Button(working ? "Waiting for browser…" : "Sign in with Google") {
+                            g.clientID = clientID; g.clientSecret = secret; error = nil; working = true
+                            Task {
+                                do { try await g.signIn() } catch { self.error = error.localizedDescription }
+                                working = false
+                            }
+                        }.disabled(clientID.isEmpty || working)
+                    }
+                }
+                if let error { Text(error).foregroundStyle(.red).font(.caption) }
+                Text("Google only lets this app add photos and manage albums it created; it can't see the rest of your library. The sign-in is stored in your Keychain.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section("Other services") {
+                Text("Google Drive, iCloud Drive, Dropbox and OneDrive: install their Mac app, then add their folder under Import → More backups (choose “Edits & exports only” to keep RAW files out of paid storage).")
+                    .font(.caption)
+                Text("Amazon Photos (unlimited full-res photos with Prime): install Amazon Photos for Mac and point its backup at ~/Pictures/R5, or add its upload folder as a backup.")
+                    .font(.caption)
+                Text("Cheapest offsite copy of the RAWs: Synology Hyper Backup → Backblaze B2 (~$6/TB/month). See the README.")
+                    .font(.caption)
+            }.foregroundStyle(.secondary)
+        }
+        .formStyle(.grouped)
     }
 }

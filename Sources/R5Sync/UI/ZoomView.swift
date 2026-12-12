@@ -17,6 +17,33 @@ final class ZoomState: ObservableObject {
     func toggle() { isFit ? actualPixels() : fit() }
 }
 
+/// Keeps several zoomable images at the same relative zoom and position (compare view, before/after split).
+@MainActor
+final class ZoomLink {
+    private final class Weak { weak var v: ZoomScrollView?; init(_ v: ZoomScrollView) { self.v = v } }
+    private var views: [Weak] = []
+    private var syncing = false
+
+    func register(_ v: ZoomScrollView) {
+        views.removeAll { $0.v == nil }
+        if !views.contains(where: { $0.v === v }) { views.append(Weak(v)) }
+    }
+
+    func changed(_ source: ZoomScrollView) {
+        guard !syncing, let state = source.relativeState else { return }
+        syncing = true
+        for w in views { if let v = w.v, v !== source { v.apply(relative: state) } }
+        syncing = false
+    }
+
+    func fitOthers(_ source: ZoomScrollView) {
+        guard !syncing else { return }
+        syncing = true
+        for w in views { if let v = w.v, v !== source { v.fitToWindow(animated: true) } }
+        syncing = false
+    }
+}
+
 /// An image you can zoom with trackpad pinch, ⌘/⌥ + scroll wheel, double-click, buttons or keys.
 /// Shows a fast preview first and swaps in the full-resolution image as soon as you zoom past "fit".
 struct ZoomableImage: NSViewRepresentable {
@@ -24,9 +51,11 @@ struct ZoomableImage: NSViewRepresentable {
     /// Full-resolution source (the original or an edited copy). For RAW files the camera's full-size embedded JPEG is used.
     let fullURL: URL
     @ObservedObject var state: ZoomState
+    var link: ZoomLink? = nil
 
     func makeNSView(context: Context) -> ZoomScrollView {
         let v = ZoomScrollView()
+        v.link = link; link?.register(v)
         v.onChange = { [weak state] pct, fit in
             Task { @MainActor in state?.percent = pct; state?.isFit = fit }
         }
@@ -37,6 +66,7 @@ struct ZoomableImage: NSViewRepresentable {
 
     func updateNSView(_ v: ZoomScrollView, context: Context) {
         state.scroll = v
+        v.link = link; link?.register(v)
         if v.fullURL != fullURL || v.previewURL != previewURL { v.load(preview: previewURL, full: fullURL) }
     }
 }
@@ -81,11 +111,15 @@ final class ZoomScrollView: NSScrollView {
     /// Until the user zooms, the image keeps fitting the window (also across window resizes and late layout).
     private var userZoomed = false
     private var loadedAt = Date()
+    private var sized = false              // real pixel size known (image metadata loaded)
     var onChange: ((Int, Bool) -> Void)?
+    weak var link: ZoomLink?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         contentView = CenteringClipView()
+        contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(boundsChanged), name: NSView.boundsDidChangeNotification, object: contentView)
         documentView = imageView
         imageView.imageScaling = .scaleAxesIndependently
         imageView.onDoubleClick = { [weak self] p in
@@ -115,7 +149,7 @@ final class ZoomScrollView: NSScrollView {
     }
 
     func load(preview: URL, full: URL) {
-        previewURL = preview; fullURL = full; loadedFull = false; userZoomed = false; loadedAt = Date()
+        previewURL = preview; fullURL = full; loadedFull = false; userZoomed = false; loadedAt = Date(); sized = false
         let token = UUID(); loadToken = token
         imageView.image = nil
         Task.detached(priority: .userInitiated) {
@@ -125,6 +159,7 @@ final class ZoomScrollView: NSScrollView {
                 guard self.loadToken == token else { return }
                 if let cg { self.imageView.image = NSImage(cgImage: cg, size: .zero) }
                 if let dims { self.pixelSize = dims } else if let cg { self.pixelSize = CGSize(width: cg.width, height: cg.height) }
+                self.sized = true
                 self.imageView.frame = NSRect(origin: .zero, size: self.docSize)
                 self.fitToWindow(animated: false)
             }
@@ -133,16 +168,28 @@ final class ZoomScrollView: NSScrollView {
 
     override func layout() {
         super.layout()
-        minMagnification = min(fitMagnification, 1) * 0.5
+        updateMinimum()
         if !userZoomed { magnification = fitMagnification }
         report()
     }
 
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        updateMinimum()
+        if !userZoomed { magnification = fitMagnification; report() }
+    }
+
+    /// "Fit" must never be clamped by a minimum computed before the view had its real size.
+    private func updateMinimum() { minMagnification = min(fitMagnification, 1) * 0.5 }
+
     func fitToWindow(animated: Bool) {
+        let wasZoomed = userZoomed
         userZoomed = false
+        updateMinimum()
         let m = fitMagnification
         if animated { animator().magnification = m } else { magnification = m }
         report()
+        if wasZoomed { link?.fitOthers(self) }
     }
 
     func zoomToActual(at docPoint: NSPoint?) {
@@ -169,6 +216,27 @@ final class ZoomScrollView: NSScrollView {
         } else {
             super.scrollWheel(with: event)
         }
+    }
+
+    /// Only the image the user is actually zooming or panning drives the others.
+    @objc private func boundsChanged() { if userZoomed { link?.changed(self) } }
+
+    /// Zoom relative to "fit" and the visible center as a fraction of the image.
+    struct RelativeState { let zoom: CGFloat; let center: CGPoint }
+    var relativeState: RelativeState? {
+        let d = docSize
+        guard sized, d.width > 0, d.height > 0, fitMagnification > 0 else { return nil }
+        let b = contentView.bounds
+        return RelativeState(zoom: magnification / fitMagnification, center: CGPoint(x: b.midX / d.width, y: b.midY / d.height))
+    }
+
+    func apply(relative s: RelativeState) {
+        let d = docSize
+        guard sized, d.width > 0 else { return }
+        userZoomed = s.zoom > 1.01
+        let m = userZoomed ? fitMagnification * s.zoom : fitMagnification
+        setMagnification(m, centeredAt: NSPoint(x: s.center.x * d.width, y: s.center.y * d.height))
+        loadFullIfNeeded(); report()
     }
 
     @objc private func didMagnify() {
@@ -222,8 +290,8 @@ struct ZoomControls: View {
             Text("\(state.percent)%").font(.caption.monospacedDigit()).frame(width: 46)
             Button { state.zoomIn() } label: { Image(systemName: "plus.magnifyingglass") }.help("Zoom in (+)")
             Divider().frame(height: 16)
-            Button("Fit") { state.fit() }.help("Fit to window (0)").fontWeight(state.isFit ? .bold : .regular)
-            Button("1:1") { state.actualPixels() }.help("Actual pixels (1) — or double-click the photo")
+            Button("Fit") { state.fit() }.help("Fit to window (Z toggles)").fontWeight(state.isFit ? .bold : .regular)
+            Button("1:1") { state.actualPixels() }.help("Actual pixels (Z) — or double-click the photo")
         }
         .buttonStyle(.borderless)
         .padding(.horizontal, 10).padding(.vertical, 6)

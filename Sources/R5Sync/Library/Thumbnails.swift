@@ -12,10 +12,10 @@ enum ThumbnailCache {
     static let previewSize = 1600
 
     static func thumbURL(root: URL, rel: String) -> URL {
-        root.appendingPathComponent(".r5sync/thumbs").appendingPathComponent(rel + ".jpg")
+        Catalog.metaDir(for: root).appendingPathComponent("thumbs").appendingPathComponent(rel + ".jpg")
     }
     static func previewURL(root: URL, rel: String) -> URL {
-        root.appendingPathComponent(".r5sync/previews").appendingPathComponent(rel + ".jpg")
+        Catalog.metaDir(for: root).appendingPathComponent("previews").appendingPathComponent(rel + ".jpg")
     }
 
     static func exists(root: URL, rel: String) -> Bool {

@@ -65,6 +65,7 @@ struct PhotoRecord: Codable, Identifiable {
     var auto: AutoVerdict?
     var ai: AIReview?
     var flag: UserFlag = .none
+    var rating: Int?               // your stars, 1…5 (nil = unrated)
     var caption: String?           // AI description
     var keywords: [String]? = nil  // AI keywords
     var edits: [String] = []       // rel paths of AI-edited copies
@@ -119,9 +120,31 @@ final class Catalog {
     static let videoExtensions: Set<String> = ["mov", "mp4", "m4v"]
     static func isVideo(_ rel: String) -> Bool { videoExtensions.contains((rel as NSString).pathExtension.lowercased()) }
     /// Folders inside a day folder that hold derived files, not originals.
-    static let derivedFolders: Set<String> = ["Edits", "Exports"]
+    /// Folders holding copies made by R5 Sync (compared case-insensitively); they're not shoots.
+    static let derivedFolders: Set<String> = ["edits", "exports", "albums", "#recycle", "@eadir"]
 
-    var metaDir: URL { root.appendingPathComponent(".r5sync", isDirectory: true) }
+    var metaDir: URL { Catalog.metaDir(for: root) }
+
+    /// Where a library keeps its catalog, thumbnails and previews: inside the library on local disks, but on this
+    /// Mac (~/Library/Caches/R5Sync/…) for a library on a network share, so browsing the NAS stays fast.
+    nonisolated(unsafe) private static var metaCache: [String: URL] = [:]
+    private static let metaLock = NSLock()
+    static func metaDir(for root: URL) -> URL {
+        let r = root.standardizedFileURL
+        metaLock.lock(); defer { metaLock.unlock() }
+        if let m = metaCache[r.path] { return m }
+        let m = computeMetaDir(r)
+        metaCache[r.path] = m
+        return m
+    }
+    private static func computeMetaDir(_ r: URL) -> URL {
+        if let v = try? r.resourceValues(forKeys: [.volumeIsLocalKey]), v.volumeIsLocal == false {
+            let name = r.pathComponents.dropFirst().joined(separator: "_").replacingOccurrences(of: " ", with: "-")
+            return FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("R5Sync/libraries/\(name)", isDirectory: true)
+        }
+        return r.appendingPathComponent(".r5sync", isDirectory: true)
+    }
     var fileURL: URL { metaDir.appendingPathComponent("catalog.json") }
 
     init(root: URL) {
@@ -170,7 +193,7 @@ final class Catalog {
                                     options: [.skipsHiddenFiles]) else { return }
         let rootPath = root.standardizedFileURL.path
         for case let url as URL in e {
-            if Self.derivedFolders.contains(url.lastPathComponent) { e.skipDescendants(); continue }
+            if Self.derivedFolders.contains(url.lastPathComponent.lowercased()) { e.skipDescendants(); continue }
             guard Self.photoExtensions.contains(url.pathExtension.lowercased()) || Self.videoExtensions.contains(url.pathExtension.lowercased()),
                   let v = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]), v.isRegularFile == true
             else { continue }

@@ -3,7 +3,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 swift build -c release
-APP="build/R5 Sync.app"
+BUILD=build
+APP="$BUILD/R5 Sync.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp .build/release/R5Sync "$APP/Contents/MacOS/R5Sync"
@@ -26,8 +27,33 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSPhotoLibraryAddUsageDescription</key><string>R5 Sync adds your picks to Photos when you ask it to.</string>
 </dict></plist>
 PLIST
-# Ad-hoc sign with an identifier-based requirement so macOS privacy permissions survive rebuilds.
-codesign --force --deep -s - -i local.r5sync -r='designated => identifier "local.r5sync"' "$APP"
+if [[ -n "${DEVELOPER_ID:-}" ]]; then
+  # Distribution build: Developer ID signature + hardened runtime, then (with NOTARY_PROFILE) notarize and staple.
+  #   DEVELOPER_ID="Developer ID Application: Your Name (TEAMID)" NOTARY_PROFILE=r5sync ./build.sh
+  # Create the profile once: xcrun notarytool store-credentials r5sync --apple-id you@example.com --team-id TEAMID
+  cat > "$BUILD/entitlements.plist" <<'ENT'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>com.apple.security.device.usb</key><true/>
+  <key>com.apple.security.personal-information.photos-library</key><true/>
+</dict></plist>
+ENT
+  codesign --force --deep --options runtime --timestamp --entitlements "$BUILD/entitlements.plist" \
+    -s "$DEVELOPER_ID" -i local.r5sync "$APP"
+  codesign --verify --strict --verbose=2 "$APP"
+  if [[ -n "${NOTARY_PROFILE:-}" ]]; then
+    ZIP="$BUILD/R5 Sync.zip"
+    ditto -c -k --keepParent "$APP" "$ZIP"
+    xcrun notarytool submit "$ZIP" --keychain-profile "$NOTARY_PROFILE" --wait
+    xcrun stapler staple "$APP"
+    ditto -c -k --keepParent "$APP" "$ZIP"
+    echo "Notarized: $ZIP is ready to share"
+  fi
+else
+  # Ad-hoc sign with an identifier-based requirement so macOS privacy permissions survive rebuilds.
+  codesign --force --deep -s - -i local.r5sync -r='designated => identifier "local.r5sync"' "$APP"
+fi
 echo "Built $APP"
 if [[ "${1:-}" == "--install" ]]; then
   rm -rf "/Applications/R5 Sync.app"

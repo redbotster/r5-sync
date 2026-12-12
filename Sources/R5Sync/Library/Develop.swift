@@ -30,7 +30,14 @@ struct EditRecipe: Codable, Equatable {
     var backgroundExposure: Double = 0  // EV, −2…+2, applied to everything else
     var backgroundSaturation: Double = 0 // −100…+100 for the background (e.g. tame a colored crowd)
     var backgroundBlur: Double = 0      // 0…100, soften a busy background
-    var hasLocal: Bool { subjectExposure != 0 || backgroundExposure != 0 || backgroundSaturation != 0 || backgroundBlur != 0 }
+    var backgroundNoiseReduction: Double = 0 // 0…100, clean up a noisy dark background without softening the subject
+    var skinSmoothing: Double = 0       // 0…100, gentle smoothing on faces only
+    var hasLocal: Bool {
+        subjectExposure != 0 || backgroundExposure != 0 || backgroundSaturation != 0 || backgroundBlur != 0 || backgroundNoiseReduction != 0
+    }
+
+    /// The same look without this photo's crop and straightening (for pasting onto other photos).
+    var withoutGeometry: EditRecipe { var r = self; r.crop = .full; r.straighten = 0; return r }
 
     struct CropRect: Codable, Equatable {
         var x: Double, y: Double, width: Double, height: Double
@@ -50,6 +57,7 @@ struct EditRecipe: Codable, Equatable {
         noiseReduction = d(.noiseReduction); vignette = d(.vignette); straighten = d(.straighten)
         subjectExposure = d(.subjectExposure); backgroundExposure = d(.backgroundExposure)
         backgroundSaturation = d(.backgroundSaturation); backgroundBlur = d(.backgroundBlur)
+        backgroundNoiseReduction = d(.backgroundNoiseReduction); skinSmoothing = d(.skinSmoothing)
         crop = (try? c.decodeIfPresent(CropRect.self, forKey: .crop)).flatMap { $0 } ?? .full
     }
 
@@ -64,6 +72,7 @@ struct EditRecipe: Codable, Equatable {
         r.noiseReduction = c(noiseReduction, 0, 100); r.vignette = c(vignette, 0, 100); r.straighten = c(straighten, -15, 15)
         r.subjectExposure = c(subjectExposure, -2, 2); r.backgroundExposure = c(backgroundExposure, -2, 2)
         r.backgroundSaturation = c(backgroundSaturation, -100, 100); r.backgroundBlur = c(backgroundBlur, 0, 100)
+        r.backgroundNoiseReduction = c(backgroundNoiseReduction, 0, 100); r.skinSmoothing = c(skinSmoothing, 0, 100)
         var k = crop
         k.x = c(k.x, 0, 0.95); k.y = c(k.y, 0, 0.95)
         k.width = c(k.width, 0.05, 1 - k.x); k.height = c(k.height, 0.05, 1 - k.y)
@@ -133,6 +142,7 @@ enum Develop {
         }
         img = applyTone(img, r)
         if r.hasLocal { img = applyLocal(img, r) }
+        if r.skinSmoothing > 0 { img = applySkin(img, amount: r.skinSmoothing / 100) }
         img = applyGeometry(img, r)
         guard let cg = context.createCGImage(img, from: img.extent.integral, format: .RGBA8, colorSpace: outputSpace) else {
             throw SyncError("Render failed for \(url.lastPathComponent)")
@@ -231,6 +241,11 @@ enum Develop {
         if r.backgroundSaturation != 0 {
             background = background.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 1 + r.backgroundSaturation / 100])
         }
+        if r.backgroundNoiseReduction > 0 {
+            let a = r.backgroundNoiseReduction / 100
+            background = background.applyingFilter("CINoiseReduction", parameters: ["inputNoiseLevel": 0.05 * a, "inputSharpness": 0.2])
+                .applyingFilter("CIMedianFilter").cropped(to: ext)
+        }
         if r.backgroundBlur > 0 {
             background = background.clampedToExtent()
                 .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: max(ext.width, ext.height) / 150 * r.backgroundBlur / 100])
@@ -238,6 +253,52 @@ enum Develop {
         }
         return subject.applyingFilter("CIBlendWithMask", parameters: [kCIInputBackgroundImageKey: background, kCIInputMaskImageKey: mask])
             .cropped(to: ext)
+    }
+
+    /// Gentle smoothing inside soft ellipses around detected faces; eyes and hair edges stay mostly crisp
+    /// because the mask fades out toward the face's edge.
+    static func applySkin(_ input: CIImage, amount: Double) -> CIImage {
+        let ext = input.extent
+        let scale = min(1, 1024 / max(ext.width, ext.height))
+        let small = input.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        guard let cg = context.createCGImage(small, from: small.extent.integral, format: .RGBA8,
+                                             colorSpace: CGColorSpace(name: CGColorSpace.sRGB)) else { return input }
+        let req = VNDetectFaceRectanglesRequest()
+        try? VNImageRequestHandler(cgImage: cg).perform([req])
+        let faces = (req.results ?? []).map(\.boundingBox)
+        guard !faces.isEmpty else { return input }
+        var mask = CIImage(color: .black).cropped(to: ext)
+        for f in faces {
+            let c = CIVector(x: ext.minX + f.midX * ext.width, y: ext.minY + f.midY * ext.height)
+            let w = max(f.width * ext.width, f.height * ext.height)
+            let blob = CIFilter(name: "CIRadialGradient", parameters: [
+                kCIInputCenterKey: c, "inputRadius0": w * 0.35, "inputRadius1": w * 0.7,
+                "inputColor0": CIColor(red: amount * 0.85, green: amount * 0.85, blue: amount * 0.85),
+                "inputColor1": CIColor.black,
+            ])?.outputImage?.cropped(to: ext)
+            if let blob { mask = blob.applyingFilter("CIMaximumCompositing", parameters: [kCIInputBackgroundImageKey: mask]) }
+        }
+        let longEdge = max(ext.width, ext.height)
+        let smooth = input.clampedToExtent()
+            .applyingFilter("CINoiseReduction", parameters: ["inputNoiseLevel": 0.08, "inputSharpness": 0])
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: longEdge / 2500])
+            .cropped(to: ext)
+        return smooth.applyingFilter("CIBlendWithMask", parameters: [kCIInputBackgroundImageKey: input, kCIInputMaskImageKey: mask])
+            .cropped(to: ext)
+    }
+
+    /// Degrees to straighten so the detected horizon is level (nil if Vision finds no clear horizon).
+    static func levelAngle(_ previewURL: URL) -> Double? {
+        guard let src = CGImageSourceCreateWithURL(previewURL as CFURL, nil),
+              let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, [kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+                                                                    kCGImageSourceThumbnailMaxPixelSize: 1024,
+                                                                    kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary)
+        else { return nil }
+        let req = VNDetectHorizonRequest()
+        try? VNImageRequestHandler(cgImage: cg).perform([req])
+        guard let h = req.results?.first else { return nil }
+        let deg = Double(h.angle) * 180 / .pi   // verified: a photo rotated +5° reads ≈ −4.5°, so straighten by this
+        return abs(deg) < 0.2 || abs(deg) > 15 ? nil : (deg * 10).rounded() / 10
     }
 
     private static func applyGeometry(_ input: CIImage, _ r: EditRecipe) -> CIImage {

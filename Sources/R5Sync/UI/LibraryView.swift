@@ -54,11 +54,13 @@ struct LibraryView: View {
     @EnvironmentObject var nav: Navigator
     @AppStorage("thumbSize", store: SyncEngine.defaults) private var thumbSize: Double = 180
     @AppStorage("thumbFill", store: SyncEngine.defaults) private var thumbFill = true
+    @AppStorage("stackBursts", store: SyncEngine.defaults) private var stackBursts = false
+    @State private var expanded: Set<String> = []     // "folder#group" stacks the user opened
     @State private var anchor: String?
     @State private var showEdit = false
     @State private var showExport = false
     @State private var confirmAICurate = false
-    enum AlbumTarget: Identifiable { case photos, nas; var id: Self { self } }
+    enum AlbumTarget: Identifiable { case photos, nas, google; var id: Self { self } }
     @State private var albumTarget: AlbumTarget?
     @State private var albumName = ""
     private var defaultAlbumName: String {
@@ -71,10 +73,48 @@ struct LibraryView: View {
     @State private var gridWidth: CGFloat = 800
     @FocusState private var gridFocused: Bool
 
-    private var items: [PhotoRecord] {
+    private var allItems: [PhotoRecord] {
         _ = library.revision
+        if let m = library.personMatches {
+            let by = Dictionary(library.records(folder: nil, filter: .all).map { ($0.rel, $0) }, uniquingKeysWith: { a, _ in a })
+            return m.rels.compactMap { by[$0] }
+        }
         return nav.query.isEmpty ? library.records(folder: nav.folder, filter: nav.filter)
                                  : library.search(nav.query, folder: nav.folder, filter: nav.filter)
+    }
+
+    private static func stackKey(_ r: PhotoRecord) -> String? { r.groupID.map { "\(r.folder)#\($0)" } }
+
+    /// Burst / similar-shot groups present in the list, with their sizes.
+    private var stackSizes: [String: Int] {
+        var n: [String: Int] = [:]
+        for r in allItems { if let k = Self.stackKey(r) { n[k, default: 0] += 1 } }
+        return n
+    }
+
+    /// With "Stack bursts" on, each group shows only its best frame (unless expanded).
+    private var items: [PhotoRecord] {
+        let all = allItems
+        guard stackBursts else { return all }
+        var bestOf: [String: PhotoRecord] = [:]
+        for r in all {
+            guard let k = Self.stackKey(r), !expanded.contains(k) else { continue }
+            if let b = bestOf[k] {
+                func rank(_ x: PhotoRecord) -> (Int, Double) {
+                    (x.flag == .pick ? 3 : x.isBest ? 2 : x.isPick ? 1 : 0, x.score ?? 0)
+                }
+                if rank(r) > rank(b) { bestOf[k] = r }
+            } else { bestOf[k] = r }
+        }
+        return all.filter { r in
+            guard let k = Self.stackKey(r), !expanded.contains(k) else { return true }
+            return bestOf[k]?.rel == r.rel
+        }
+    }
+
+    private func toggleStack(_ r: PhotoRecord) {
+        guard let k = Self.stackKey(r) else { return }
+        if expanded.contains(k) { expanded.remove(k) } else { expanded.insert(k) }
     }
 
     private var title: String {
@@ -96,13 +136,16 @@ struct LibraryView: View {
     var body: some View {
         let list = items
         Group {
-            if let current = nav.viewer {
+            if let c = nav.compare, c.count >= 2 {
+                CompareView(rels: c).id(c.joined())
+            } else if let current = nav.viewer {
                 PhotoViewer(rels: list.map(\.rel).contains(current) ? list.map(\.rel) : [current], current: current)
                     .id(nav.place.key)
             } else {
-                grid(list)
+                grid(list).safeAreaInset(edge: .top, spacing: 0) { personBanner }
             }
         }
+        .onChange(of: nav.place) { _, _ in library.personMatches = nil }
         .navigationTitle(title)
         .navigationSubtitle(subtitle(list))
         .toolbar { toolbar(list) }
@@ -112,28 +155,66 @@ struct LibraryView: View {
         .sheet(item: $albumTarget) { t in
             let targets = targetRels(list)
             VStack(alignment: .leading, spacing: 12) {
-                Text(t == .photos ? "Add \(targets.count) to a Photos album" : "Copy \(targets.count) to a NAS album").font(.title3.bold())
-                Text("Edited versions are used where they exist.").foregroundStyle(.secondary)
+                Text(t == .photos ? "Add \(targets.count) to a Photos album" : t == .nas ? "Copy \(targets.count) to a NAS album"
+                     : "Upload \(targets.count) to Google Photos").font(.title3.bold())
+                Text("Edited versions are used where they exist." + (t == .google ? " RAW originals are sent as full-size JPEGs. Uploads count toward your Google storage." : ""))
+                    .foregroundStyle(.secondary)
+                if t == .google && !GooglePhotos.shared.signedIn {
+                    Label("Sign in to Google Photos first: Settings (⌘,) → Sharing", systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
+                }
                 TextField("Album name", text: $albumName).textFieldStyle(.roundedBorder)
                 HStack {
                     Spacer()
                     Button("Cancel") { albumTarget = nil }.keyboardShortcut(.cancelAction)
-                    Button(t == .photos ? "Add to Photos" : "Copy to NAS") {
+                    Button(t == .photos ? "Add to Photos" : t == .nas ? "Copy to NAS" : "Upload") {
                         let name = albumName
                         albumTarget = nil
-                        Task { t == .photos ? await library.addToPhotosAlbum(rels: targets, album: name)
-                                            : await library.copyToNASAlbum(rels: targets, album: name) }
-                    }.keyboardShortcut(.defaultAction).disabled(albumName.isEmpty)
+                        Task {
+                            switch t {
+                            case .photos: await library.addToPhotosAlbum(rels: targets, album: name)
+                            case .nas: await library.copyToNASAlbum(rels: targets, album: name)
+                            case .google: await library.uploadToGooglePhotos(rels: targets, album: name)
+                            }
+                        }
+                    }.keyboardShortcut(.defaultAction).disabled(albumName.isEmpty || (t == .google && !GooglePhotos.shared.signedIn))
                 }
             }
             .padding(20).frame(width: 420)
         }
-        .onReceive(NotificationCenter.default.publisher(for: .r5OpenPhoto)) { n in nav.viewer = n.object as? String }
+        .onReceive(NotificationCenter.default.publisher(for: .r5OpenPhoto)) { n in
+            if let c = n.object as? [String] { nav.compare = c.isEmpty ? nil : c; return }
+            nav.compare = nil
+            nav.viewer = n.object as? String
+        }
         .confirmationDialog("Curate with Claude?", isPresented: $confirmAICurate) {
             Button("Run AI curation") { Task { await library.curate(folder: nav.folder, ai: true) } }
         } message: {
             let e = library.aiCurateEstimate(folder: nav.folder)
             Text(String(format: "Claude reviews %d photos: a second opinion on hidden frames, ranking inside each burst, and the best of the set. Estimated cost up to $%.2f.", e.images, e.usd))
+        }
+    }
+
+    @State private var personName = ""
+    @State private var naming = false
+
+    @ViewBuilder private var personBanner: some View {
+        if let m = library.personMatches {
+            HStack(spacing: 10) {
+                AsyncImageView(url: library.thumbURL(m.anchor), contentMode: .fill).frame(width: 34, height: 34).clipShape(Circle())
+                Text("Photos of \(m.label)").font(.headline)
+                Text("\(m.rels.count) found, closest first · face matching runs on this Mac").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                if naming {
+                    TextField("Name", text: $personName).frame(width: 140).textFieldStyle(.roundedBorder)
+                        .onSubmit { library.namePerson(in: m.anchor, name: personName); naming = false }
+                } else {
+                    Button("Name…") { personName = m.label == "this person" ? "" : m.label; naming = true }
+                }
+                Button("Select all") { nav.selection = Set(m.rels) }
+                Button("Done") { library.personMatches = nil }.keyboardShortcut(.cancelAction)
+            }
+            .padding(.horizontal, 14).padding(.vertical, 8)
+            .background(.bar)
         }
     }
 
@@ -184,6 +265,11 @@ struct LibraryView: View {
             } label: { Label("Curate", systemImage: "sparkles.rectangle.stack") }
             .disabled(library.busy).help("Hide blurry shots and pick the best")
 
+            if nav.viewer == nil, nav.compare == nil {
+                Button { compareSelection(list) } label: { Label("Compare", systemImage: "rectangle.split.2x1") }
+                    .disabled(!(2...4).contains(nav.selection.count))
+                    .help("Compare the 2–4 selected photos side by side (C)")
+            }
             Button { showEdit = true } label: { Label("AI Edit", systemImage: "wand.and.stars") }
                 .disabled(library.busy || list.isEmpty)
                 .help("AI-develop the selection (or everything shown) into new copies")
@@ -192,6 +278,7 @@ struct LibraryView: View {
                 Divider()
                 Button("Add to Photos album…") { albumTarget = .photos; albumName = defaultAlbumName }
                 Button("Copy to NAS album…") { albumTarget = .nas; albumName = defaultAlbumName }
+                Button("Upload to Google Photos album…") { albumTarget = .google; albumName = defaultAlbumName }
                 Divider()
                 ShareLink(items: targetRels(list).prefix(200).map { library.shareURL($0) }) {
                     Text("Share (AirDrop, Messages, Mail)…")
@@ -215,6 +302,7 @@ struct LibraryView: View {
         if nav.viewer == nil {
             ToolbarItem(placement: .automatic) {
                 Menu {
+                    Toggle("Stack bursts (show the best frame of each)", isOn: $stackBursts)
                     Toggle("Square thumbnails", isOn: $thumbFill)
                     Divider()
                     Button("Larger (+)") { thumbSize = min(480, thumbSize * 1.25) }
@@ -241,7 +329,11 @@ struct LibraryView: View {
                         let recs = section.items
                         Section {
                             ForEach(recs) { r in
-                                ThumbCell(record: r, selected: nav.selection.contains(r.rel), size: thumbSize, fill: thumbFill)
+                                let k = Self.stackKey(r)
+                                ThumbCell(record: r, selected: nav.selection.contains(r.rel), size: thumbSize, fill: thumbFill,
+                                          stack: stackBursts ? k.flatMap { stackSizes[$0] }.flatMap { $0 > 1 ? $0 : nil } : nil,
+                                          stackOpen: k.map(expanded.contains) ?? false,
+                                          onStack: { toggleStack(r) })
                                     .id(r.rel)
                                     .onTapGesture(count: 2) { nav.open(r.rel) }
                                     .onTapGesture { click(r.rel, in: list) }
@@ -301,12 +393,20 @@ struct LibraryView: View {
                 thumbSize = press.characters == "-" ? max(110, thumbSize / 1.25) : min(480, thumbSize * 1.25)
                 return .handled
             }
-            .onKeyPress(characters: .init(charactersIn: "pxu ")) { press in
+            .onKeyPress(characters: .init(charactersIn: "pxu 012345cs")) { press in
                 let targets = Array(nav.selection)
                 switch press.characters {
                 case "p": library.setFlag(.pick, for: targets)
                 case "x": library.setFlag(.hidden, for: targets)
                 case "u": library.setFlag(.none, for: targets)
+                case "0": library.setRating(nil, for: targets)
+                case "1", "2", "3", "4", "5": library.setRating(Int(press.characters), for: targets)
+                case "c": compareSelection(list)
+                case "s":
+                    if let a = anchor ?? nav.selection.first, let r = library.catalog[a] {
+                        if !stackBursts { stackBursts = true; expanded = [] }
+                        toggleStack(r)
+                    }
                 case " ": if let first = anchor ?? nav.selection.first { nav.open(first) }
                 default: return .ignored
                 }
@@ -355,6 +455,14 @@ struct LibraryView: View {
         }
     }
 
+    private func compareSelection(_ list: [PhotoRecord]) {
+        let order = list.map(\.rel).filter(nav.selection.contains)
+        guard (2...4).contains(order.count) else {
+            library.say("Select 2 to 4 photos to compare (⌘-click)"); return
+        }
+        nav.compare = order
+    }
+
     private func click(_ rel: String, in list: [PhotoRecord]) {
         gridFocused = true
         let mods = NSEvent.modifierFlags
@@ -378,11 +486,31 @@ struct LibraryView: View {
         Button("Pick (P)") { library.setFlag(.pick, for: targets) }
         Button("Hide (X)") { library.setFlag(.hidden, for: targets) }
         Button("Clear flag (U)") { library.setFlag(.none, for: targets) }
+        Menu("Rating") {
+            ForEach(1...5, id: \.self) { n in Button(String(repeating: "★", count: n)) { library.setRating(n, for: targets) } }
+            Button("No rating") { library.setRating(nil, for: targets) }
+        }
+        if (2...4).contains(targets.count) { Button("Compare (C)") { nav.compare = targets } }
+        if targets.count == 1 && !r.isVideo {
+            Button("Photos of This Person") { Task { _ = await library.findPerson(in: r.rel) } }
+        }
+        if let k = Self.stackKey(r), (stackSizes[k] ?? 0) > 1 {
+            Button(expanded.contains(k) || !stackBursts ? "Collapse burst (S)" : "Expand burst (S)") {
+                if !stackBursts { stackBursts = true; expanded = [] } else { toggleStack(r) }
+            }
+        }
         Divider()
         Button("AI Edit…") { nav.selection = Set(targets); showEdit = true }
+        if let rc = library.copiedRecipe {
+            Button("Paste Edit Settings to \(targets.count) (free)  ⇧⌘V") { Task { await library.applyRecipe(rc, to: targets) } }
+        }
+        if let e = r.edits.last(where: { !Catalog.isVideo($0) }) {
+            Button("Copy Edit Settings  ⇧⌘C") { library.copiedRecipe = library.recipe(forEdit: e) }
+        }
         Button("Export…") { nav.selection = Set(targets); showExport = true }
         Divider()
         Button("Show original in Finder") { NSWorkspace.shared.activateFileViewerSelecting([library.originalURL(r.rel)]) }
+        OpenWithMenu(url: library.shareURL(r.rel))
     }
 }
 
@@ -392,6 +520,9 @@ struct ThumbCell: View {
     let selected: Bool
     let size: Double
     var fill = true
+    var stack: Int? = nil          // burst size when stacked
+    var stackOpen = false
+    var onStack: () -> Void = {}
 
     var body: some View {
         Color.black.opacity(0.25)
@@ -412,6 +543,23 @@ struct ThumbCell: View {
                     if !record.edits.isEmpty { badge("wand.and.stars", .purple, "Edited") }
                     Spacer(minLength: 0)
                     if record.isVideo { badge("play.fill", .white, "Video") }
+                }
+                .padding(5)
+            }
+            .overlay(alignment: .bottom) {
+                HStack(spacing: 3) {
+                    if let n = record.rating {
+                        Text(String(repeating: "★", count: n)).font(.caption2).foregroundStyle(.yellow)
+                            .padding(.horizontal, 5).padding(.vertical, 2).background(.black.opacity(0.6), in: Capsule())
+                    }
+                    Spacer(minLength: 0)
+                    if let n = stack {
+                        Button(action: onStack) {
+                            Label("\(n)", systemImage: stackOpen ? "rectangle.stack.badge.minus" : "rectangle.stack")
+                                .font(.caption2.weight(.semibold)).foregroundStyle(.white)
+                                .padding(.horizontal, 6).padding(.vertical, 2).background(.black.opacity(0.65), in: Capsule())
+                        }.buttonStyle(.plain).help(stackOpen ? "Collapse this burst (S)" : "\(n) similar frames: show them all (S)")
+                    }
                 }
                 .padding(5)
             }

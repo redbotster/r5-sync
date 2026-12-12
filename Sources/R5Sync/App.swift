@@ -7,6 +7,7 @@ struct R5SyncApp: App {
     @StateObject private var library: LibraryEngine
     @StateObject private var assistant: LibraryAssistant
     @StateObject private var nav = Navigator()
+    @AppStorage("menuBar", store: SyncEngine.defaults) private var showMenuBar = true
 
     init() {
         let lib = LibraryEngine(root: SyncEngine.savedDestination)
@@ -30,14 +31,22 @@ struct R5SyncApp: App {
                     engine.onDestinationChanged = { [weak library] url in library?.setRoot(url) }
                     appDelegate.control = ControlServer(engine: engine, library: library, assistant: assistant)
                     appDelegate.control?.start()
+                    Notifier.requestPermission()
+                    ClaudeClient.warmUp()
                 }
         }
         .windowResizability(.contentMinSize)
         .defaultSize(width: 1360, height: 880)
-        .commands { NavigationCommands(nav: nav) }
+        .commands { NavigationCommands(nav: nav, library: library) }
 
         Settings {
             AISettingsView().environmentObject(library)
+        }
+
+        MenuBarExtra(isInserted: $showMenuBar) {
+            MenuBarContent().environmentObject(engine).environmentObject(library).environmentObject(nav)
+        } label: {
+            Image(systemName: engine.syncing ? "arrow.triangle.2.circlepath.camera.fill" : "camera.aperture")
         }
     }
 }
@@ -48,7 +57,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.regular)   // needed when launched as a bare SwiftPM binary
         NSApp.activate(ignoringOtherApps: true)
     }
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    /// With the menu-bar icon on, closing the window keeps R5 Sync running (auto-sync, the API, backups).
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        !(SyncEngine.defaults.object(forKey: "menuBar") as? Bool ?? true)
+    }
 }
 
 struct ImportView: View {
@@ -72,6 +84,8 @@ struct ImportView: View {
                         destinationSection
                         Divider()
                         nasSection
+                        Divider()
+                        backupsSection
                     }
                     .padding(8)
                 }
@@ -131,7 +145,7 @@ struct ImportView: View {
                     .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
             }
             ForEach(engine.sources, id: \.id) { src in
-                SourceRow(source: src, stats: engine.stats[src.id])
+                SourceRow(source: src, stats: engine.stats[src.id], safety: engine.safety[src.id], checking: engine.checkingSafety)
             }
         }
     }
@@ -188,6 +202,56 @@ struct ImportView: View {
             Toggle("Copy to the NAS after every sync", isOn: $engine.nasEnabled)
                 .toggleStyle(.checkbox).disabled(engine.nasTarget == nil || engine.syncing)
         }
+    }
+
+    // MARK: Extra backups
+
+    private var backupsSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("More backups").font(.headline)
+                Spacer()
+                Button("Back up now") { Task { await engine.backupNow() } }
+                    .disabled(engine.syncing || (engine.nasTarget == nil && engine.extraBackups.isEmpty))
+                Menu("Add folder…") {
+                    ForEach(ExtraBackup.suggestions().filter { p in !engine.extraBackups.contains { $0.path == p } }, id: \.self) { p in
+                        Button(ExtraBackup(path: p).label) { engine.extraBackups.append(ExtraBackup(path: p, mode: .jpegs)) }
+                    }
+                    Divider()
+                    Button("Choose a folder…") { chooseBackupFolder() }
+                }
+                .fixedSize().disabled(engine.syncing)
+            }
+            if engine.extraBackups.isEmpty {
+                Text("Copy the library to Google Drive for desktop, iCloud Drive, Amazon Photos' folder or an external disk after each sync. Tip: choose “Edits & exports only” for cloud folders so RAW files don't fill them.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach($engine.extraBackups) { $b in
+                HStack {
+                    Toggle("", isOn: $b.enabled).labelsHidden().toggleStyle(.checkbox)
+                    Image(systemName: b.path.contains("Google") ? "g.circle.fill" : b.path.contains("Mobile Documents") ? "icloud.fill" : "externaldrive.fill")
+                        .foregroundStyle(.secondary)
+                    Text(b.label).lineLimit(1).truncationMode(.middle)
+                    Spacer()
+                    Picker("", selection: $b.mode) {
+                        Text("Everything").tag(ExtraBackup.Mode.everything)
+                        Text("Edits & exports only").tag(ExtraBackup.Mode.jpegs)
+                    }.labelsHidden().fixedSize()
+                    Button { engine.extraBackups.removeAll { $0.path == b.path } } label: { Image(systemName: "minus.circle") }
+                        .buttonStyle(.borderless).help("Stop backing up here (nothing is deleted)")
+                }
+            }
+            Toggle("Verify every backup copy with checksums (slower; catches silent corruption)", isOn: $engine.verifyChecksums)
+                .toggleStyle(.checkbox)
+        }
+    }
+
+    private func chooseBackupFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.canCreateDirectories = true
+        panel.message = "Pick a folder to copy your photos into after each sync"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        engine.extraBackups.append(ExtraBackup(path: url.path))
     }
 
     private func chooseNAS() {
@@ -311,8 +375,34 @@ struct ImportView: View {
 struct SourceRow: View {
     let source: PhotoSource
     let stats: SourceStats?
+    var safety: SafeStatus? = nil
+    var checking = false
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            row
+            if let s = safety {
+                HStack(spacing: 6) {
+                    Image(systemName: s.safe ? "checkmark.shield.fill" : s.missingCount > 0 ? "exclamationmark.shield.fill" : "shield.lefthalf.filled")
+                        .foregroundStyle(s.safe ? .green : s.missingCount > 0 ? .orange : .yellow)
+                    Text(s.headline).font(.callout)
+                    if !s.nasChecked && s.missingCount == 0 { Text("(NAS not connected, so not checked)").font(.caption).foregroundStyle(.secondary) }
+                    Spacer()
+                    if checking { ProgressView().controlSize(.small) }
+                }
+                .help(s.safe ? "Every file on this card is on your Mac and on the NAS, matched by name and size. You can format the card in the camera."
+                             : s.missing.isEmpty ? "" : "Not copied yet: " + s.missing.joined(separator: ", "))
+            }
+            if let st = stats, st.duplicates > 0 {
+                Text("\(st.duplicates) files are second copies (the camera recorded to both cards); each is imported once.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(12)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var row: some View {
         HStack(spacing: 12) {
             Image(systemName: source.kind == .camera ? "camera.fill" : "sdcard.fill")
                 .font(.title2).frame(width: 32)
@@ -332,7 +422,44 @@ struct SourceRow: View {
                 ProgressView().controlSize(.small)
             }
         }
-        .padding(12)
-        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+
+// MARK: - Menu bar
+
+struct MenuBarContent: View {
+    @EnvironmentObject var engine: SyncEngine
+    @EnvironmentObject var library: LibraryEngine
+    @EnvironmentObject var nav: Navigator
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        let newFiles = engine.stats.values.reduce(0) { $0 + $1.newFiles }
+        let newBytes = engine.stats.values.reduce(Int64(0)) { $0 + $1.newBytes }
+        if engine.sources.isEmpty {
+            Text("No camera or card connected")
+        }
+        ForEach(engine.sources, id: \.id) { src in
+            let st = engine.stats[src.id]
+            Text("\(src.displayName): \(st.map { $0.newFiles > 0 ? "\($0.newFiles) new" : "all imported" } ?? "scanning…")")
+            if let s = engine.safety[src.id] { Text((s.safe ? "✓ " : "") + s.headline).font(.caption) }
+        }
+        Divider()
+        if engine.syncing {
+            Text("\(engine.progress.phase) \(engine.progress.index) of \(engine.progress.total)…")
+            Button("Cancel") { engine.cancel() }
+        } else {
+            Button(newFiles > 0 ? "Import \(newFiles) new (\(fmtBytes(newBytes)))" : "Nothing new to import") { engine.sync() }
+                .disabled(newFiles == 0)
+            Button("Back up now") { Task { await engine.backupNow() } }
+                .disabled(engine.nasTarget == nil && engine.extraBackups.isEmpty)
+        }
+        if let j = library.job { Text("\(j.title) \(j.index)/\(j.total)") }
+        Divider()
+        Button("Open R5 Sync") { openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true) }.keyboardShortcut("o")
+        Button("Open Library") { nav.place = .collection(.all); openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true) }
+        Divider()
+        Button("Quit R5 Sync") { NSApp.terminate(nil) }.keyboardShortcut("q")
     }
 }

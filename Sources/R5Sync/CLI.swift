@@ -34,9 +34,14 @@ struct CLI {
       r5sync progress [--json]                   Progress of a running sync
       r5sync cancel                              Stop after the current file
       r5sync log      [--json] [-n N]            Recent activity
+      r5sync backup   [--json]                   NAS + every extra backup folder now
+      r5sync verify   [--nas] [--json]           Re-hash the library (and NAS copies) against import fingerprints
+      r5sync safe     [--json]                   Is every file on the card on the Mac and NAS? (safe to format)
       r5sync config   [--json] [--dest PATH] [--by-date | --flat] [--auto-sync on|off]
                       [--range all|last24h|last48h|last7d]
                       [--nas-url smb://host/Share | /Volumes/Share/folder | ""] [--nas on|off]
+                      [--backup-add PATH [--jpegs]] [--backup-remove PATH] (Google Drive, iCloud Drive, a disk…)
+                      [--verify-checksums on|off] [--notifications on|off]
       r5sync diagnose [--json]                   USB bus vs. camera-service check
 
     LIBRARY (browse, curate, edit — originals are never modified)
@@ -48,17 +53,21 @@ struct CLI {
       r5sync curate   [--folder DAY] [--ai] [--yes]
                                                  Hide blurry/unusable, group bursts, pick best of set
       r5sync flag     pick|hidden|clear PATH...  Set or clear a flag
+      r5sync rate     0-5 PATH...                Your star rating (0 clears); written to XMP
+      r5sync paste    --from EDIT [--geometry] TARGETS  Apply an edit's settings to other photos (free)
+      r5sync gphotos  --album NAME TARGETS       Upload to a Google Photos album (edits when they exist)
+      r5sync person   PATH [--name NAME]         Photos of the same person (face match on this Mac)
       r5sync export   [--size 2048|full] [--format jpeg|heic] [--raw] [--to DIR] [--originals]
                       [--folder DAY] [--filter F] [PATH...]
                                                  Copies into DAY/Exports/<size>px/ (or --to DIR); uses each
                                                  photo's newest edit unless --originals
-      r5sync edit     [--prompt "..."] [--preset NAME] [--like PATH] [--folder DAY] [--filter F] [--yes] [PATH...]
+      r5sync edit     [--prompt "..."] [--preset NAME] [--like PATH] [--economy] [--folder DAY] [--filter F] [--yes] [PATH...]
                                                  AI develop from RAW into new copies in DAY/Edits/
       r5sync describe [--folder DAY] [--filter F] [PATH...]   AI captions + keywords
       r5sync xmp      [--folder DAY]             Write XMP sidecars (stars, rejects, captions) for Lightroom
       r5sync ask      "PROMPT" [--new]           Tell Claude what to do with the library (tools: search, view,
                                                  flag, edit, export, curate…); prints the conversation
-      r5sync ai       [--key -] [--model ID] [--house-style "..."] [--json]
+      r5sync ai       [--key -] [--model ID] [--small-model ID] [--limit USD] [--house-style "..."] [--json]
                                                  Show / set AI settings. --key - reads the API key from stdin.
       r5sync presets  [--add NAME --prompt "..." [--like PATH]] [--delete NAME]
       r5sync mcp                                 MCP server on stdio (Claude Desktop / Claude Code / any MCP client)
@@ -119,6 +128,41 @@ struct CLI {
             if code != 202 { fail(resp?["error"] as? String ?? "Couldn't start NAS copy", code: 2) }
             watchSync(afterRun: before)
 
+        case "backup":
+            ensureApp()
+            let before = (get("/progress")?["run_id"] as? Int) ?? 0
+            let (code, resp) = request("POST", "/backup")
+            if code == 409 { fail(resp?["error"] as? String ?? "A sync is already running", code: 3) }
+            if code != 202 { fail(resp?["error"] as? String ?? "Couldn't start the backup", code: 2) }
+            watchSync(afterRun: before)
+
+        case "verify":
+            ensureApp()
+            let before = (get("/progress")?["run_id"] as? Int) ?? 0
+            let (code, resp) = request("POST", "/verify", body: ["nas": args.contains("--nas")])
+            if code != 202 { fail(resp?["error"] as? String ?? "Couldn't start verify", code: code == 409 ? 3 : 2) }
+            // Wait for the run to finish, then print the verify summary (not the sync one).
+            while ((get("/progress")?["run_id"] as? Int) ?? 0) <= before || (get("/progress")?["syncing"] as? Bool) == true {
+                Thread.sleep(forTimeInterval: 2)
+                if !json, let p = get("/progress"), let i = p["index"], let t = p["total"] { FileHandle.standardError.write(Data("\rVerifying \(i)/\(t)   ".utf8)) }
+            }
+            let v = get("/verify") ?? [:]
+            if json { emit(v) } else { print("\n" + (v["summary"] as? String ?? "done")) }
+            let bad = ((v["changed"] as? [Any])?.count ?? 0) + ((v["nas_different"] as? [Any])?.count ?? 0)
+            exit(bad > 0 ? 1 : 0)
+
+        case "safe":
+            ensureApp()
+            _ = get("/safety?refresh=1"); Thread.sleep(forTimeInterval: 3)
+            let r = get("/safety") ?? [:]
+            if json { emit(r); exit(0) }
+            for src in r["sources"] as? [[String: Any]] ?? [] {
+                let s = src["safety"] as? [String: Any]
+                print("\(src["name"] ?? ""): \(s?["summary"] ?? "not checked yet")")
+                for m in s?["missing_examples"] as? [String] ?? [] { print("  not copied: \(m)") }
+            }
+            exit(0)
+
         case "progress":
             ensureApp(launch: false)
             let p = get("/progress") ?? [:]
@@ -151,6 +195,24 @@ struct CLI {
                 guard ["on", "off"].contains(n) else { fail("--nas takes on|off", code: 64) }
                 body["nas_enabled"] = n == "on"
             }
+            if let p = value("--backup-add") {
+                var list = (get("/status")?["backups"] as? [[String: Any]]) ?? []
+                list.removeAll { $0["path"] as? String == (p as NSString).expandingTildeInPath }
+                list.append(["path": (p as NSString).expandingTildeInPath, "mode": args.contains("--jpegs") ? "jpegs" : "everything"])
+                body["extra_backups"] = list
+            }
+            if let p = value("--backup-remove") {
+                let list = ((get("/status")?["backups"] as? [[String: Any]]) ?? []).filter { $0["path"] as? String != (p as NSString).expandingTildeInPath }
+                body["extra_backups"] = list
+            }
+            if let v = value("--verify-checksums") {
+                guard ["on", "off"].contains(v) else { fail("--verify-checksums takes on|off", code: 64) }
+                body["verify_checksums"] = v == "on"
+            }
+            if let v = value("--notifications") {
+                guard ["on", "off"].contains(v) else { fail("--notifications takes on|off", code: 64) }
+                body["notifications"] = v == "on"
+            }
             if let a = value("--auto-sync") {
                 guard ["on", "off"].contains(a) else { fail("--auto-sync takes on|off", code: 64) }
                 body["auto_sync"] = a == "on"
@@ -158,9 +220,11 @@ struct CLI {
             if ping() {
                 let (code, r) = body.isEmpty ? (200, get("/status")) : request("POST", "/config", body: body)
                 if code != 200 { fail(r?["error"] as? String ?? "config failed", code: 2) }
-                let cfg = ["destination": r?["destination"] ?? "", "organize_by_date": r?["organize_by_date"] ?? true,
-                           "auto_sync": r?["auto_sync"] ?? false, "range_preset": r?["range_preset"] ?? "all",
-                           "nas": r?["nas"] ?? NSNull()]
+                let st: [String: Any] = r ?? [:]
+                var cfg: [String: Any] = [:]
+                for k in ["destination", "organize_by_date", "auto_sync", "range_preset", "nas", "backups", "verify_checksums", "notifications"] {
+                    cfg[k] = st[k] ?? NSNull()
+                }
                 if json { emit(cfg) } else { cfg.sorted { $0.key < $1.key }.forEach { print("\($0.key): \($0.value)") } }
             } else {
                 // App not running: edit the shared settings directly.
@@ -197,7 +261,7 @@ struct CLI {
         case "mcp":
             MCPServer(cli: self).run()
 
-        case "library", "photos", "search", "thumbs", "curate", "flag", "export", "edit", "describe", "xmp", "ask", "ai", "presets":
+        case "library", "photos", "search", "rate", "paste", "gphotos", "person", "thumbs", "curate", "flag", "export", "edit", "describe", "xmp", "ask", "ai", "presets":
             ensureApp()
             libraryCommand(cmd)
 
@@ -211,7 +275,7 @@ struct CLI {
     /// Positional args after the command, skipping flags and their values.
     private var positional: [String] {
         let valued: Set<String> = ["--folder", "--filter", "--limit", "--size", "--format", "--prompt", "--preset", "--like",
-                                   "--key", "--model", "--house-style", "--add", "--delete", "--timeout", "-n", "--to", "--since", "--until", "--range", "--dest", "--nas-url", "--nas-subpath", "--nas", "--auto-sync"]
+                                   "--key", "--model", "--house-style", "--small-model", "--limit", "--from", "--album", "--name", "--backup-add", "--backup-remove", "--verify-checksums", "--notifications", "--add", "--delete", "--timeout", "-n", "--to", "--since", "--until", "--range", "--dest", "--nas-url", "--nas-subpath", "--nas", "--auto-sync"]
         var out: [String] = []; var i = 1
         while i < args.count {
             if valued.contains(args[i]) { i += 2; continue }
@@ -328,6 +392,49 @@ struct CLI {
             if json { emit(r) } else { print("Updated \(r["updated"] ?? 0) photo(s)") }
             exit(0)
 
+        case "person":
+            guard let p = paths.first else { fail("usage: r5sync person PATH [--name NAME]", code: 64) }
+            var b: [String: Any] = ["path": p]
+            if let n = value("--name") { b["name"] = n }
+            let r = post("/library/person", b)
+            if let e = r["error"] { fail("\(e)", code: 1) }
+            Thread.sleep(forTimeInterval: 0.5)
+            while (get("/library")?["job"] as? [String: Any]) != nil { Thread.sleep(forTimeInterval: 1) }
+            Thread.sleep(forTimeInterval: 0.5)
+            let m = get("/library/person") ?? [:]
+            if json { emit(m) } else {
+                print("\(m["count"] ?? 0) photo(s) of \(m["name"] ?? "this person"), closest first:")
+                for x in (m["paths"] as? [String] ?? []).prefix(50) { print("  \(x)") }
+            }
+            exit(0)
+
+        case "gphotos":
+            var b = targetBody(paths: paths)
+            b["album"] = value("--album") ?? "R5 Sync"
+            if b["paths"] == nil && b["folder"] == nil && b["filter"] == nil { fail("Say which photos: PATH..., --folder or --filter (e.g. --filter picks)", code: 64) }
+            let r = post("/library/google-photos", b)
+            if let e = r["error"] { fail("\(e)", code: 1) }
+            if !json { print("Uploading \(r["photos"] ?? 0) photo(s) to “\(r["album"] ?? "")”…") }
+            waitLibraryJob()
+
+        case "paste":
+            guard let from = value("--from") else { fail("usage: r5sync paste --from DAY/Edits/NAME.jpg [--geometry] (PATH... | --folder | --filter)", code: 64) }
+            var b = targetBody(paths: paths)
+            b["from"] = from
+            if args.contains("--geometry") { b["geometry"] = true }
+            let r = post("/library/apply-recipe", b)
+            if r["error"] != nil { fail("\(r["error"]!)", code: 1) }
+            if !json { print("Applying to \(r["photos"] ?? 0) photo(s)…") }
+            waitLibraryJob()
+
+        case "rate":
+            guard let f = paths.first.flatMap(Int.init), (0...5).contains(f), paths.count > 1 else {
+                fail("usage: r5sync rate 0-5 PATH...   (0 clears)", code: 64)
+            }
+            let r = post("/library/rate", ["rating": f, "paths": Array(paths.dropFirst())])
+            if json { emit(r) } else { print("Updated \(r["updated"] ?? 0) photo(s)") }
+            exit(0)
+
         case "export":
             var b = targetBody(paths: paths)
             if let s = value("--size") { b["max_pixel"] = s == "full" ? 0 : (Int(s) ?? 2048) }
@@ -344,6 +451,7 @@ struct CLI {
             if let p = value("--prompt") { b["instruction"] = p }
             if let p = value("--preset") { b["preset"] = p }
             if let l = value("--like") { b["reference_path"] = l }
+            if args.contains("--economy") { b["economy"] = true }
             if b["instruction"] == nil && b["preset"] == nil && b["reference_path"] == nil {
                 fail("Give --prompt, --preset or --like.", code: 64)
             }
@@ -393,10 +501,17 @@ struct CLI {
             }
             if let m = value("--model") { b["model"] = m }
             if let h = value("--house-style") { b["house_style"] = h }
+            if let m = value("--small-model") { b["small_model"] = m }
+            if let l = value("--limit").flatMap(Double.init) { b["monthly_limit_usd"] = l }
             let r = b.isEmpty ? (get("/ai") ?? [:]) : post("/ai", b)
             if json { emit(r); exit(0) }
             print("Claude: \(r["configured"] as? Bool == true ? "configured" : "not configured — r5sync ai --key - (reads key from stdin)")")
-            print("Model: \(r["model"] ?? "")")
+            print("Model: \(r["model"] ?? "")  ·  captions/scenes: \(r["small_model"] ?? "")")
+            if let sp = r["spend"] as? [String: Any] {
+                let lim = sp["monthly_limit_usd"] as? Double ?? 0
+                print(String(format: "Spent this month: $%.2f%@", sp["this_month_usd"] as? Double ?? 0,
+                             lim > 0 ? String(format: " (limit $%.2f)", lim) : " (no limit; set with --limit 20)"))
+            }
             if let h = r["house_style"] as? String, !h.isEmpty { print("House style: \(h)") }
             print("Presets: " + ((r["presets"] as? [[String: Any]])?.compactMap { $0["name"] as? String }.joined(separator: ", ") ?? ""))
             exit(0)

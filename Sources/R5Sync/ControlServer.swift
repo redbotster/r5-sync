@@ -133,6 +133,23 @@ final class ControlServer {
             if engine.nasTarget == nil { return (400, ["error": "No NAS set up. POST /config {\"nas_url\": \"smb://host/Share\"}"]) }
             Task { await engine.mirrorNow() }
             return (202, ["started": true, "target": engine.nasTarget!.label])
+        case ("POST", "/backup"):
+            if engine.syncing { return (409, ["started": false, "error": "A sync is already running"]) }
+            if engine.nasTarget == nil && engine.extraBackups.isEmpty { return (400, ["error": "No NAS or backup folder set up"]) }
+            Task { await engine.backupNow() }
+            return (202, ["started": true])
+        case ("POST", "/verify"):
+            if engine.syncing { return (409, ["started": false, "error": "A sync is already running"]) }
+            let obj = (try? JSONSerialization.jsonObject(with: r.body)) as? [String: Any] ?? [:]
+            let nas = obj["nas"] as? Bool ?? false
+            Task { engine.lastVerify = await engine.verifyLibrary(nas: nas) }
+            return (202, ["started": true, "nas": nas])
+        case ("GET", "/verify"):
+            return (200, engine.lastVerify ?? ["result": NSNull()])
+        case ("GET", "/safety"):
+            if r.query["refresh"] != nil { Task { await engine.checkSafety() } }
+            return (200, ["sources": engine.sources.map { s in
+                ["id": s.id, "name": s.displayName, "safety": engine.safety[s.id]?.json ?? NSNull()] as [String: Any] }])
         case ("POST", "/cancel"):
             engine.cancel()
             return (200, ["cancelling": engine.syncing])
@@ -164,6 +181,16 @@ final class ControlServer {
                 }
             }
             if let b = obj["nas_enabled"] as? Bool { engine.nasEnabled = b && engine.nasTarget != nil }
+            if let list = obj["extra_backups"] as? [[String: Any]] {
+                engine.extraBackups = list.compactMap { d in
+                    guard let p = d["path"] as? String, !p.isEmpty else { return nil }
+                    return ExtraBackup(path: (p as NSString).expandingTildeInPath,
+                                       mode: ExtraBackup.Mode(rawValue: d["mode"] as? String ?? "") ?? .everything,
+                                       enabled: d["enabled"] as? Bool ?? true)
+                }
+            }
+            if let b = obj["verify_checksums"] as? Bool { engine.verifyChecksums = b }
+            if let b = obj["notifications"] as? Bool { Notifier.enabled = b }
             if let p = obj["range_preset"] as? String {
                 guard let rp = RangePreset(rawValue: p), rp != .custom else {
                     return (400, ["error": "range_preset must be one of all, last24h, last48h, last7d"])
@@ -233,7 +260,10 @@ extension ControlServer {
                 let e = library.aiCurateEstimate(folder: obj["folder"] as? String)
                 return (200, ["photos": e.images, "usd": (e.usd * 100).rounded() / 100])
             }
-            return (200, ["photos": rels.count, "usd": (library.aiEditEstimate(count: rels.count) * 100).rounded() / 100])
+            let eco = obj["economy"] as? Bool ?? false
+            return (200, ["photos": rels.count, "usd": (library.aiEditEstimate(count: rels.count, economy: eco) * 100).rounded() / 100,
+                          "economy": eco, "this_month_usd": (Spend.thisMonth * 100).rounded() / 100,
+                          "monthly_limit_usd": Spend.monthlyLimit])
         case ("POST", "/library/edit"):
             if library.busy { return busy }
             if !ClaudeClient.isConfigured { return (400, ["error": "No Claude API key configured"]) }
@@ -247,9 +277,10 @@ extension ControlServer {
             o.preset = obj["preset"] as? String
             if let p = o.preset, AISettings.preset(named: p) == nil { return (400, ["error": "No preset named \(p)"]) }
             o.referencePath = obj["reference_path"] as? String
+            o.economy = obj["economy"] as? Bool ?? false
             Task { await library.aiEdit(rels: rels, options: o) }
             return (202, ["started": true, "photos": rels.count,
-                          "estimated_usd": (library.aiEditEstimate(count: rels.count) * 100).rounded() / 100])
+                          "estimated_usd": (library.aiEditEstimate(count: rels.count, economy: o.economy) * 100).rounded() / 100, "economy": o.economy])
         case ("POST", "/library/render"):
             // Apply an explicit develop recipe (no AI, free) into a new copy in Edits/.
             guard let rel = obj["path"] as? String, library.catalog[rel] != nil else { return (400, ["error": "path must be a library photo"]) }
@@ -276,6 +307,56 @@ extension ControlServer {
             let rels = targets(obj)
             library.setFlag(f, for: rels)
             return (200, ["updated": rels.count])
+        case ("POST", "/library/rate"):
+            guard let n = obj["rating"] as? Int, (0...5).contains(n) else { return (400, ["error": "rating must be 0…5 (0 clears)"]) }
+            let rels = targets(obj)
+            library.setRating(n == 0 ? nil : n, for: rels)
+            return (200, ["updated": rels.count])
+        case ("POST", "/library/apply-recipe"):
+            if library.busy { return busy }
+            var recipe: EditRecipe?
+            if let from = obj["from"] as? String { recipe = library.recipe(forEdit: from) }
+            if let r = obj["recipe"], let d = try? JSONSerialization.data(withJSONObject: r) { recipe = try? JSONDecoder().decode(EditRecipe.self, from: d) }
+            guard let recipe else { return (400, ["error": "Give \"recipe\" or \"from\" (an edited copy with a recipe .json)"]) }
+            let rels = targets(obj)
+            if rels.isEmpty { return (400, ["error": "No photos matched"]) }
+            let geo = obj["geometry"] as? Bool ?? false
+            Task { await library.applyRecipe(recipe, to: rels, includeGeometry: geo, source: obj["from"] as? String) }
+            return (202, ["started": true, "photos": rels.count])
+        case ("GET", "/library/level"):
+            guard let p = r.query["path"] else { return (400, ["error": "path required"]) }
+            return (200, ["straighten": Develop.levelAngle(library.previewURL(p)).map { $0 as Any } ?? NSNull()])
+        case ("POST", "/library/google-photos"):
+            if library.busy { return busy }
+            guard GooglePhotos.shared.signedIn else { return (400, ["error": "Not signed in to Google Photos (Settings → Sharing)"]) }
+            let rels = targets(obj)
+            if rels.isEmpty { return (400, ["error": "No photos matched"]) }
+            let album = obj["album"] as? String ?? "R5 Sync"
+            Task { await library.uploadToGooglePhotos(rels: rels, album: album) }
+            return (202, ["started": true, "photos": rels.count, "album": album])
+        case ("POST", "/library/location"):
+            if library.busy { return busy }
+            switch obj["location"] as? String {
+            case "local": library.setRoot(engine.destination)
+            case "nas":
+                guard let t = engine.nasTarget, let m = t.mountedRoot() else { return (400, ["error": "The NAS isn't connected"]) }
+                library.setRoot(t.subpath.isEmpty ? m : m.appendingPathComponent(t.subpath, isDirectory: true))
+            default: return (400, ["error": "location must be local or nas"])
+            }
+            return (200, ["root": library.catalog.root.path])
+        case ("POST", "/library/person"):
+            if library.busy { return busy }
+            guard let rel = obj["path"] as? String, library.catalog[rel] != nil else { return (400, ["error": "path must be a library photo"]) }
+            Task {
+                _ = await library.findPerson(in: rel, faceIndex: obj["face"] as? Int)
+                if let n = obj["name"] as? String, !n.isEmpty { library.namePerson(in: rel, name: n, faceIndex: obj["face"] as? Int ?? 0) }
+            }
+            return (202, ["started": true, "note": "poll GET /library/person for the matches"])
+        case ("GET", "/library/person"):
+            guard let m = library.personMatches else { return (200, ["matches": NSNull()]) }
+            return (200, ["anchor": m.anchor, "name": m.label, "count": m.rels.count, "paths": m.rels])
+        case ("POST", "/library/undo"):
+            library.undo(); return (200, ["ok": true])
         case ("GET", "/library/search"):
             let filter = LibraryFilter(rawValue: r.query["filter"] ?? "all") ?? .all
             let res = library.search(r.query["q"] ?? "", folder: r.query["folder"], filter: filter)
@@ -299,7 +380,7 @@ extension ControlServer {
             Task { await library.writeXMP(folder: obj["folder"] as? String) }
             return (202, ["started": true])
         case ("POST", "/library/settings"):
-            if let k = obj["anthropic_api_key"] as? String { ClaudeClient.Keychain.write(k) }
+            if let k = obj["anthropic_api_key"] as? String { Task.detached { ClaudeClient.Keychain.write(k) } }
             if let b = obj["auto_thumbnails"] as? Bool { library.autoThumbnails = b }
             if let b = obj["auto_curate"] as? Bool { library.autoCurate = b }
             if let b = obj["auto_ai_curate"] as? Bool { library.autoAICurate = b }
@@ -323,6 +404,8 @@ extension ControlServer {
             var out: [String: Any] = ["nav": SyncEngine.defaults.string(forKey: "uiNav") ?? "import"]
             if let rel = obj["open"] as? String { NotificationCenter.default.post(name: .r5OpenPhoto, object: rel) }
             if obj["close"] as? Bool == true { NotificationCenter.default.post(name: .r5OpenPhoto, object: nil) }
+            if let c = obj["compare"] as? [String] { NotificationCenter.default.post(name: .r5OpenPhoto, object: c) }
+            if let st = obj["stack"] as? Bool { SyncEngine.defaults.set(st, forKey: "stackBursts") }
             if let path = obj["snapshot"] as? String {
                 // One PNG per visible window (main window first, then sheets/panels): path, path-1, path-2…
                 var saved: [String] = []
@@ -343,12 +426,18 @@ extension ControlServer {
         case ("GET", "/ai"):
             return (200, AISettings.json)
         case ("POST", "/ai"):
-            if let k = obj["api_key"] as? String { ClaudeClient.Keychain.write(k) }
+            if let k = obj["api_key"] as? String { ClaudeClient.setStored(!k.isEmpty); Task.detached { ClaudeClient.Keychain.write(k) } }
             if let m = obj["model"] as? String {
                 guard ClaudeClient.models.contains(where: { $0.0 == m }) else { return (400, ["error": "Unknown model \(m)"]) }
                 SyncEngine.defaults.set(m, forKey: "aiModel")
             }
             if let h = obj["house_style"] as? String { AISettings.houseStyle = h }
+            if let m = obj["small_model"] as? String {
+                guard ClaudeClient.models.contains(where: { $0.0 == m }) else { return (400, ["error": "Unknown model \(m)"]) }
+                SyncEngine.defaults.set(m, forKey: "aiSmallModel")
+            }
+            if let l = obj["monthly_limit_usd"] as? Double { Spend.monthlyLimit = l }
+            else if let l = obj["monthly_limit_usd"] as? Int { Spend.monthlyLimit = Double(l) }
             for (k, v) in obj["prompts"] as? [String: Any] ?? [:] where ["edit", "curate", "assistant"].contains(k) {
                 AISettings.setPrompt(k, (v as? String).flatMap { $0.isEmpty ? nil : $0 })
             }

@@ -53,6 +53,22 @@ r5sync ask "…"                                 # in-app Claude assistant with 
 - `POST /library/scenes {"folder"}` names scenes with Claude (≈ $0.03); `GET /library/scenes` reads them.
 - Paid actions: the CLI refuses non-interactive spends over $0.50 without `--yes`.
 
+## Backups, safety, sharing
+```sh
+r5sync safe --json        # per card: safe_to_format, on_mac, on_nas, missing
+r5sync verify [--nas]     # SHA-256 vs import fingerprints (.r5sync/checksums.json)
+r5sync backup             # NAS + extra folders now;  r5sync config --backup-add DIR [--jpegs]
+r5sync person PATH [--name N] --json   # face-similar photos (on-device, free)
+r5sync gphotos --album NAME TARGETS    # needs Google sign-in in Settings → Sharing
+r5sync rate 0-5 PATH...  |  r5sync paste --from EDIT TARGETS  |  r5sync edit --economy (Batch API, half price)
+```
+- API: `GET /safety` (`?refresh=1`), `POST /verify {"nas"}` + `GET /verify`, `POST /backup`,
+  `POST /library/person {"path","name"}` + `GET /library/person`, `POST /library/google-photos {"album",targets}`,
+  `POST /library/location {"location":"local"|"nas"}` (browse the NAS; its cache lives in ~/Library/Caches/R5Sync).
+- `/config` also takes `extra_backups:[{path,mode:"everything"|"jpegs",enabled}]`, `verify_checksums`, `notifications`.
+- `ANTHROPIC_API_KEY` in the app's environment overrides the Keychain key (no prompt); useful for testing after a rebuild.
+- Tests: `swift test` (Swift Testing; no Xcode needed).
+
 ## Gotchas
 - NAS mirror = `destination` → share, matched by relative path and size. Sync results carry a `nas` object.
 - After rebuilding, reinstall and relaunch the app. The identifier-based signature keeps the

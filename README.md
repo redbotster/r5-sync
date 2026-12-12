@@ -25,6 +25,8 @@ a warm film look and export them at 2048 px"*.
 - [Command line](#command-line)
 - [HTTP API (for scripts and AI agents)](#http-api-for-scripts-and-ai-agents)
 - [NAS backup](#nas-backup)
+- [More backups: cloud folders, Google Photos, Backblaze B2](#more-backups-cloud-folders-google-photos-backblaze-b2)
+- [Safe to format and checksums](#safe-to-format-and-checksums)
 - [Library: curate, edit, export](#library-curate-edit-export)
 - [AI features (Claude)](#ai-features-claude)
 - [MCP server](#mcp-server)
@@ -60,6 +62,17 @@ a warm film look and export them at 2048 px"*.
 | 🎥 **Video** | Clips are imported, shown with poster frames, played inline, and can be trimmed losslessly into a new file. |
 | 🔍 **Zoom** | Pinch, ⌘/⌥-scroll or +/− to zoom, 0 to fit, 1 for 100 %, double-click to toggle, drag to pan. The full-resolution image loads as you zoom in. |
 | 🔌 **MCP server** | `r5sync mcp` exposes import, curation, editing and export as named tools for Claude Desktop, Claude Code and any other MCP client. |
+| 🛡️ **Safe to format** | Each card shows whether every file on it is already on your Mac *and* the NAS, so you know when it's safe to format it in the camera. |
+| 🔐 **Checksums** | A SHA-256 fingerprint is taken of every file at import. `r5sync verify` re-reads the library (and the NAS copies) to catch silent corruption; backups can be verified as they're copied. |
+| ☁️ **More backups** | Copy the library into Google Drive for desktop, iCloud Drive, Dropbox, an external disk… after each sync. "Edits & exports only" keeps RAW files out of paid cloud storage. |
+| 📸 **Google Photos** | Upload picks or edits straight into a Google Photos album (your own OAuth client; RAWs go up as full-size JPEGs). |
+| 👯 **Compare and bursts** | Compare 2–4 frames side by side with linked zoom. "Stack bursts" collapses each moment to its best frame (370 photos → 89 frames on a figure-skating show). |
+| 🧑 **Find a person** | "Photos of This Person" ranks every photo by face similarity, all on your Mac. Name the person to search for them later. |
+| ⭐ **Ratings and undo** | 1–5 stars (0–5 keys), pick/hide, and ⌘Z / ⇧⌘Z for every flag and rating change. Stars go into the XMP sidecars. |
+| 🎚️ **Before / after, copy / paste** | Hold `\` for the original, `Y` for side by side. Copy an edit's settings (⇧⌘C) and paste them onto a whole scene (⇧⌘V) for free. Local edits include skin smoothing, background-only noise reduction and auto-level. |
+| 💸 **AI cost controls** | Economy mode sends edits through the Message Batches API at half price. Prompts are cached, captions and scene names use Haiku, and Settings shows spending per month and feature with an optional monthly limit. |
+| 🔔 **Menu bar and notifications** | A menu-bar icon shows what's on the card and imports or backs up in one click; notifications tell you when long jobs finish. Closing the window keeps R5 Sync running. |
+| 🗄️ **Browse the NAS** | Switch the library to the NAS to browse every backed-up shoot, including ones no longer on your Mac. Its thumbnails are cached on the Mac. |
 | 🏷️ **Lightroom-friendly** | Writes XMP sidecars with stars, rejects, color labels, captions and keywords. |
 
 ## How it works
@@ -185,6 +198,22 @@ r5sync xmp                             # sidecars for Lightroom / Capture One
 r5sync ask "hide every frame where her eyes are closed, then export my picks at 1080 px"
 r5sync ai --key -                      # store the Claude API key (reads stdin)
 r5sync presets --add "Rink" --prompt "neutral white ice, natural skin, lift shadows"
+r5sync edit --preset "Stage / concert light" --filter picks --economy --yes   # Batch API, half price
+r5sync rate 5 2026-12-12/4P0A6014.CR3            # stars 0–5
+r5sync paste --from 2026-12-12/Edits/4P0A6014-ai1.jpg --folder 2026-12-12   # same look, no AI cost
+r5sync person 2026-12-12/4P0A6270.CR3 --name Emma   # photos of the same person
+r5sync gphotos --album "Nutcracker 2026" --filter picks
+r5sync ai --small-model claude-haiku-5-5 --limit 20  # captions model, $20/month cap
+```
+
+### Backup and safety commands
+
+```sh
+r5sync safe                         # is every file on the card on the Mac and the NAS?
+r5sync verify [--nas]               # re-hash the library (and NAS copies) against import fingerprints
+r5sync backup                       # NAS + every extra backup folder, now
+r5sync config --backup-add "~/Library/CloudStorage/GoogleDrive-…/My Drive/R5" --jpegs
+r5sync config --verify-checksums on --notifications on
 ```
 
 ## HTTP API (for scripts and AI agents)
@@ -246,6 +275,54 @@ How the mirror behaves:
 - If the share isn't mounted, it mounts it with `NetFS` using your Keychain credentials. An existing
   AFP mount of the same share is recognised, and new mounts use SMB because AFP is deprecated.
 - The mirror also runs after a *partial* sync, so whatever arrived is backed up.
+
+## More backups: cloud folders, Google Photos, Backblaze B2
+
+**Cloud folders.** Under *Import → More backups*, click **Add folder…**. R5 Sync suggests the Google
+Drive for desktop, iCloud Drive, Dropbox and OneDrive folders it finds. After every sync (or with
+**Back up now**) the library is copied there with the same rules as the NAS mirror: same layout,
+skip what's present, verify, never delete. Choose **Edits & exports only** for cloud folders. A
+shoot of RAWs is 20–40 GB, while its edits and exports are a few hundred MB.
+
+**Google Photos.** Google requires each app to bring its own OAuth client, which takes about 5 minutes:
+1. At [console.cloud.google.com](https://console.cloud.google.com), create a project and enable the
+   **Photos Library API**.
+2. Set up the *OAuth consent screen* (External, add yourself as a test user).
+3. *Credentials → Create credentials → OAuth client ID → Desktop app*.
+4. In R5 Sync: **Settings (⌘,) → Sharing**, paste the client ID and secret, then **Sign in with Google**.
+
+Then choose **Share → Upload to Google Photos album…** in the library, or run
+`r5sync gphotos --album NAME --filter picks`. The app can only add photos and manage the albums it
+created; it can't read the rest of your Google Photos. The sign-in token is kept in your Keychain.
+
+**Amazon Photos** gives Prime members unlimited full-resolution photo storage (RAW included). Install
+Amazon Photos for Mac and add `~/Pictures/R5` as a backup folder in its settings.
+
+**The cheapest offsite copy of everything: Backblaze B2 from the NAS.** On a Synology, install
+**Hyper Backup**, create a task *Cloud service → S3 Storage → Backblaze B2*, select the `R5 Sync`
+shared folder, and schedule it nightly. Turn on versioning and keep the default integrity check.
+B2 costs about **$6 per TB per month**. A year of shooting (~2 TB) costs roughly $12/month, and your
+Mac never has to stay awake for it.
+
+| Option | Good for | Cost (2026, approx.) |
+|---|---|---|
+| NAS (local) | Fast second copy of everything | Hardware you own |
+| Backblaze B2 via Hyper Backup | Offsite copy of all RAWs | ~$6/TB/month |
+| Amazon Photos | Offsite RAWs if you have Prime | Included with Prime |
+| Google Drive / iCloud folder | Edits & exports on every device | Your existing plan |
+| Google Photos album | Sharing picks with family | Counts toward Google storage |
+
+## Safe to format and checksums
+
+- **Safe to format.** After every scan and sync, each card is compared with the library (and the NAS,
+  if it's connected) by date folder, name and size. The Import page shows *"Safe to format: all 3,618
+  files are on your Mac and the NAS"*, or what's missing. `r5sync safe` prints the same thing.
+- **Fingerprints.** Every imported file gets a SHA-256 in `.r5sync/checksums.json`. `r5sync verify`
+  re-reads every file and reports anything that changed. `--nas` also compares the NAS copies.
+- **Verified backups.** With *Verify every backup copy with checksums* on, each NAS or backup copy is
+  read back and compared before it's accepted.
+- **Dual-card recording.** When both cards hold the same shot, it's counted and imported once, and the
+  card row says how many second copies there were.
 
 ## Library: curate, edit, export
 
@@ -385,6 +462,13 @@ while a wireless connection is active.
 - **Dual-slot recording:** if the R5 records to both cards, the camera lists every shot twice. Copies
   with the same name and size are deduplicated automatically.
 - **Undated files** go into `Undated/` and are only included when no date filter is set.
+- **Speed:** the R5's USB-C port and most cheap readers run at USB 2.0 (~16–35 MB/s), and so does
+  anything plugged into a USB 2.0 hub or dock. A **CFexpress Type B reader on a USB 3.2 / 10 Gb/s
+  port, plugged straight into the Mac**, reads 500+ MB/s, which turns an hour-long card into a few
+  minutes. The Import page warns when a source is on a USB 2.0 link.
+- **Keychain prompt after updating:** a self-built app gets a new signature each build, so macOS asks
+  again for the Claude key. Click **Always Allow**. The prompt never freezes the app; AI features wait
+  for it.
 - **Logs:** `~/Library/Logs/R5Sync.log` (app), `/usr/bin/log show --predicate 'process == "ptpcamerad"'` (macOS).
 
 ## Project layout
@@ -396,6 +480,11 @@ Sources/R5Sync/
   CLI.swift                  Entry point: GUI, or the r5sync CLI (talks to the app over HTTP)
   App.swift                  SwiftUI app, Import page, Settings
   MCP.swift                  `r5sync mcp`: MCP server over stdio
+  Backup.swift               Checksums, extra backup folders, safe-to-format status
+  Notifier.swift             macOS notifications
+  GooglePhotos.swift         OAuth (loopback + PKCE) and Google Photos Library API uploads
+  Library/Faces.swift        On-device face index and "photos of this person"
+  UI/CompareView.swift       Side-by-side compare with linked zoom, stars, Open With
   UI/Navigation.swift        Sidebar, navigator (back/forward), Go menu, ⌘K palette, shortcuts
   UI/LibraryView.swift       Grid with day/scene sections, toolbar, sharing, thumbnail cells
   UI/LibrarySheets.swift     Viewer, AI edit, export, assistant panel, AI settings, video
@@ -413,8 +502,22 @@ Sources/R5Sync/
   NAS.swift                  Share detection, NetFS mounting, picked-folder → share URL
   ControlServer.swift        Localhost HTTP API (Network.framework)
   USBProbe.swift             IOKit check of the raw USB bus, for diagnosis
+Tests/R5SyncTests/           Swift Testing suite (`swift test`): dates, recipes, pricing, checksums
 CLAUDE.md                    Briefing for AI coding agents
 ```
+
+### Building for other Macs
+
+`./build.sh` ad-hoc signs the app, which is fine on your own Mac. To share it, sign with a Developer ID
+and notarize:
+
+```sh
+xcrun notarytool store-credentials r5sync --apple-id you@example.com --team-id TEAMID   # once
+DEVELOPER_ID="Developer ID Application: Your Name (TEAMID)" NOTARY_PROFILE=r5sync ./build.sh
+```
+
+That builds with the hardened runtime, notarizes, staples, and leaves `build/R5 Sync.zip` ready to
+hand out.
 
 ## FAQ
 

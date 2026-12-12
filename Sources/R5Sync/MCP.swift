@@ -35,6 +35,8 @@ struct MCPServer {
          "inputSchema": obj(["paths": paths], ["paths"])],
         ["name": "set_flag", "description": "Pick, hide or clear (back to automatic) photos. Reversible.",
          "inputSchema": obj(["paths": paths, "flag": ["type": "string", "enum": ["pick", "hidden", "clear"]]], ["paths", "flag"])],
+        ["name": "set_rating", "description": "Your 1–5 star rating (0 clears). Written to Lightroom XMP.",
+         "inputSchema": obj(["paths": paths, "rating": ["type": "integer", "minimum": 0, "maximum": 5]], ["paths", "rating"])],
         ["name": "curate", "description": "Run curation: on-device (free) hides blurry/unusable frames, groups bursts, picks best; ai=true adds Claude's review (costs money).",
          "inputSchema": obj(["folder": ["type": "string"], "ai": ["type": "boolean"]])],
         ["name": "export_photos", "description": "Make smaller copies into DAY/Exports/<size>px/.",
@@ -46,6 +48,12 @@ struct MCPServer {
                                             "reference_path": ["type": "string"]]) { a, _ in a })],
         ["name": "render_recipe", "description": "Apply an explicit develop recipe (no AI, free) into a new copy. Keys: exposure, temperature (+warmer), tint (+magenta), contrast, highlights, shadows, whites, blacks, vibrance, saturation, clarity, sharpening, noiseReduction, vignette, straighten, crop{x,y,width,height}, subjectExposure, backgroundExposure, backgroundSaturation, backgroundBlur.",
          "inputSchema": obj(["path": ["type": "string"], "recipe": ["type": "object"]], ["path", "recipe"])],
+        ["name": "apply_recipe", "description": "Copy an edited photo's settings (from = its Edits/… path) or an explicit recipe onto other photos. Free; crop/straighten are skipped unless geometry=true.",
+         "inputSchema": obj(target.merging(["from": ["type": "string"], "recipe": ["type": "object"], "geometry": ["type": "boolean"]]) { a, _ in a })],
+        ["name": "upload_google_photos", "description": "Upload photos (edits when they exist) to a Google Photos album. Requires Google sign-in in the app's Settings.",
+         "inputSchema": obj(target.merging(["album": ["type": "string"]]) { a, _ in a })],
+        ["name": "find_person", "description": "Find photos of the same person as the main face in a photo (on-device face matching; free). Optionally name them.",
+         "inputSchema": obj(["path": ["type": "string"], "name": ["type": "string"]], ["path"])],
         ["name": "estimate_cost", "description": "Estimated USD for ai_edit on the given photos, or for AI curation (action='ai-curate').",
          "inputSchema": obj(target.merging(["action": ["type": "string", "enum": ["ai-edit", "ai-curate"]]]) { a, _ in a })],
         ["name": "describe_photos", "description": "AI captions + keywords (costs money).", "inputSchema": obj(target)],
@@ -130,10 +138,19 @@ struct MCPServer {
             }
             return (out, out.isEmpty)
         case "set_flag": return post("/library/flag", a)
+        case "set_rating": return post("/library/rate", a)
         case "curate": return post("/library/curate", a)
         case "export_photos": return post("/library/export", a)
         case "ai_edit": return post("/library/edit", a)
         case "render_recipe": return post("/library/render", a)
+        case "apply_recipe": return post("/library/apply-recipe", a)
+        case "upload_google_photos": return post("/library/google-photos", a)
+        case "find_person":
+            _ = post("/library/person", a)
+            Thread.sleep(forTimeInterval: 0.5)
+            while (cli.get("/library")?["job"] as? [String: Any]) != nil { Thread.sleep(forTimeInterval: 1) }
+            Thread.sleep(forTimeInterval: 0.5)
+            return get("/library/person")
         case "estimate_cost": return post("/library/estimate", a)
         case "describe_photos": return post("/library/describe", a)
         case "list_presets":

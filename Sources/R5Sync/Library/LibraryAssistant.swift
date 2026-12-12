@@ -53,11 +53,11 @@ final class LibraryAssistant: ObservableObject {
 
     func ask(_ prompt: String) async {
         guard !running else { return }
-        guard let auth = ClaudeClient.resolveAuth() else {
+        guard let auth = await ClaudeClient.auth() else {
             transcript.append(.init(kind: .error, text: "Add a Claude API key in Settings first."))
             return
         }
-        let client = ClaudeClient(auth: auth)
+        let client = ClaudeClient(auth: auth, feature: "assistant")
         running = true; cancel = false
         defer { running = false }
         transcript.append(.init(kind: .user, text: prompt))

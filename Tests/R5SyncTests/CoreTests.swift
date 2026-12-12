@@ -1,0 +1,109 @@
+import Testing
+import Foundation
+import CoreImage
+@testable import R5Sync
+
+@Suite struct DateRangeTests {
+    @Test func relativeDurations() throws {
+        let d = try #require(DateRange.parseDate("48h"))
+        #expect(abs(Date().timeIntervalSince(d) - 48 * 3600) < 5)
+        #expect(DateRange.parseDate("7d") != nil)
+        #expect(DateRange.parseDate("90m") != nil)
+        #expect(DateRange.parseDate("nonsense") == nil)
+    }
+    @Test func dayEndInclusive() throws {
+        let start = try #require(DateRange.parseDate("2026-12-10"))
+        let end = try #require(DateRange.parseDate("2026-12-10", endOfDay: true))
+        #expect(end.timeIntervalSince(start) == 86399)
+        let r = DateRange(since: start, until: end)
+        #expect(r.contains(start.addingTimeInterval(3600)))
+        #expect(!r.contains(end.addingTimeInterval(2)))
+    }
+    @Test func undatedOnlyWithoutFilter() {
+        #expect(DateRange(since: nil, until: nil).contains(nil))
+        #expect(!DateRange(since: Date(), until: nil).contains(nil))
+    }
+}
+
+@Suite struct RecipeTests {
+    @Test func partialRecipeDecodes() throws {
+        let r = try JSONDecoder().decode(EditRecipe.self, from: Data(#"{"exposure":0.5,"skinSmoothing":20}"#.utf8))
+        #expect(r.exposure == 0.5)
+        #expect(r.skinSmoothing == 20)
+        #expect(r.contrast == 0)
+        #expect(r.crop.isFull)
+    }
+    @Test func clampsAIOutput() {
+        var r = EditRecipe()
+        r.exposure = 9; r.straighten = -40; r.vignette = -5; r.temperature = .nan; r.skinSmoothing = 400
+        let c = r.clamped()
+        #expect(c.exposure == 3)
+        #expect(c.straighten == -15)
+        #expect(c.vignette == 0)
+        #expect(c.temperature == 0)
+        #expect(c.skinSmoothing == 100)
+    }
+    @Test func pasteWithoutGeometry() {
+        var r = EditRecipe()
+        r.straighten = 3; r.crop = .init(x: 0.1, y: 0.1, width: 0.5, height: 0.5); r.exposure = 1
+        let g = r.withoutGeometry
+        #expect(g.straighten == 0 && g.crop.isFull && g.exposure == 1)
+    }
+    @Test func renderingIsStableForIdentity() {
+        // A neutral recipe must not change the image (mean colour within rounding).
+        let img = CIImage(color: CIColor(red: 0.4, green: 0.5, blue: 0.6)).cropped(to: CGRect(x: 0, y: 0, width: 64, height: 64))
+        let out = Develop.applyTone(img, EditRecipe())
+        let ctx = CIContext()
+        var px = [Float](repeating: 0, count: 4)
+        ctx.render(out.cropped(to: CGRect(x: 32, y: 32, width: 1, height: 1)), toBitmap: &px, rowBytes: 16,
+                   bounds: CGRect(x: 32, y: 32, width: 1, height: 1), format: .RGBAf, colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+        #expect(abs(px[0] - 0.4) < 0.02 && abs(px[1] - 0.5) < 0.02 && abs(px[2] - 0.6) < 0.02)
+    }
+}
+
+@Suite struct CostTests {
+    @Test func cacheAndBatchPricing() {
+        var u = ClaudeClient.Usage(inputTokens: 1_000_000, outputTokens: 0)
+        u.model = "claude-opus-5-5"
+        #expect(abs(ClaudeClient.usd(u) - 4) < 1e-9)
+        u.batch = true
+        #expect(abs(ClaudeClient.usd(u) - 2) < 1e-9)
+        var c = ClaudeClient.Usage(inputTokens: 0, outputTokens: 0)
+        c.model = "claude-opus-5-5"; c.cacheRead = 1_000_000
+        #expect(abs(ClaudeClient.usd(c) - 0.2) < 1e-9)
+        var h = ClaudeClient.Usage(inputTokens: 0, outputTokens: 1_000_000)
+        h.model = "claude-haiku-5-5"
+        #expect(abs(ClaudeClient.usd(h) - 0.5) < 1e-9)
+    }
+}
+
+@Suite struct BackupTests {
+    @Test func sha256KnownValue() throws {
+        let u = FileManager.default.temporaryDirectory.appendingPathComponent("r5test-\(UUID()).txt")
+        try Data("abc".utf8).write(to: u)
+        defer { try? FileManager.default.removeItem(at: u) }
+        #expect(try ChecksumStore.sha256(u) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    }
+    @Test func checksumStorePersists() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("r5lib-\(UUID())", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let s = ChecksumStore(root: root); s.set("2026-12-12/A.CR3", "deadbeef"); s.save()
+        #expect(ChecksumStore(root: root)["2026-12-12/A.CR3"] == "deadbeef")
+    }
+    @Test func cloudFolderModeSkipsRAW() {
+        let b = ExtraBackup(path: "/tmp/x", mode: .jpegs)
+        #expect(b.includes("2026-12-12/Edits/4P0A1-ai1.jpg"))
+        #expect(!b.includes("2026-12-12/4P0A1.CR3"))
+        #expect(ExtraBackup(path: "/tmp/x").includes("2026-12-12/4P0A1.CR3"))
+    }
+    @Test func safeToFormatNeedsTwoCopies() {
+        var s = SafeStatus(nasChecked: true)
+        s.total = 10; s.onMac = 10; s.onNAS = 9; s.onBoth = 9
+        #expect(!s.safe)
+        s.onNAS = 10; s.onBoth = 10
+        #expect(s.safe)
+        s.missingCount = 1
+        #expect(!s.safe && s.headline.hasPrefix("Not safe"))
+    }
+}

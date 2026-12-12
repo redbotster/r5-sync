@@ -15,6 +15,7 @@ struct SourceStats {
     var bytes: Int64 = 0
     var newFiles = 0
     var newBytes: Int64 = 0
+    var duplicates = 0          // same shot recorded on both cards (each is copied once)
 }
 
 struct SyncProgress {
@@ -65,6 +66,24 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
     nonisolated(unsafe) static let defaults = UserDefaults(suiteName: "local.r5sync.shared")!
     /// Set when a Canon camera is on the USB bus but macOS's camera service isn't exposing it.
     @Published private(set) var diagnosis: String?
+    /// Per source: is every file already copied to the Mac (and NAS)? Updated after scans and syncs.
+    @Published private(set) var safety: [String: SafeStatus] = [:]
+    @Published private(set) var checkingSafety = false
+    /// Folders to copy the library into after each sync (Google Drive for desktop, iCloud Drive, a disk…).
+    @Published var extraBackups: [ExtraBackup] = [] {
+        didSet { if persistSettings { Self.defaults.set(try? JSONEncoder().encode(extraBackups), forKey: "extraBackups") } }
+    }
+    /// Read every NAS / backup copy back and compare SHA-256 (slower, catches silent corruption).
+    @Published var verifyChecksums = false {
+        didSet { if persistSettings { Self.defaults.set(verifyChecksums, forKey: "verifyChecksums") } }
+    }
+    private var listings: [String: [RemoteFile]] = [:]
+    var lastVerify: [String: Any]?
+    private var checksumStores: [String: ChecksumStore] = [:]
+    func checksums(for root: URL) -> ChecksumStore {
+        if let c = checksumStores[root.path] { return c }
+        let c = ChecksumStore(root: root); checksumStores[root.path] = c; return c
+    }
     /// Optional structured event stream (used by the CLI's --json mode).
     var eventSink: ((_ type: String, _ fields: [String: Any]) -> Void)?
     private(set) var enumeratedLocalDevices = false
@@ -119,7 +138,7 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
     private var autoSyncedSources: Set<String> = []
     private var rescanTask: Task<Void, Never>?
 
-    private static let dayFormat: DateFormatter = {
+    nonisolated(unsafe) static let dayFormat: DateFormatter = {
         let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; f.locale = Locale(identifier: "en_US_POSIX"); return f
     }()
 
@@ -138,6 +157,10 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
         customUntil = Date()
         super.init()
         log = Self.loadHistory()
+        persistSettings = false
+        extraBackups = d.data(forKey: "extraBackups").flatMap { try? JSONDecoder().decode([ExtraBackup].self, from: $0) } ?? []
+        verifyChecksums = d.bool(forKey: "verifyChecksums")
+        persistSettings = true
     }
 
     /// The activity log persists in ~/Library/Logs/R5Sync.log; the window shows the most recent 500 lines from it,
@@ -273,13 +296,17 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
             guard let self, !Task.isCancelled else { return }
             self.scanning = true
             var newStats: [String: SourceStats] = [:]
+            var seen = Set<String>()        // name|size|date across all sources (dual-card recording)
             for src in self.sources where src.isReady {
                 do {
                     let files = try await src.listFiles()
+                    self.listings[src.id] = files
                     var s = SourceStats()
                     let range = self.activeRange
                     for f in files {
                         s.files += 1; s.bytes += f.size
+                        let key = "\(f.name)|\(f.size)|\(f.date?.timeIntervalSince1970 ?? 0)"
+                        if !seen.insert(key).inserted { s.duplicates += 1; continue }
                         if range.contains(f.date) && self.plan(f) != nil { s.newFiles += 1; s.newBytes += f.size }
                     }
                     newStats[src.id] = s
@@ -291,6 +318,7 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
             self.stats = newStats
             self.scanning = false
             self.maybeAutoSync()
+            if !self.syncing { Task { await self.checkSafety() } }
         }
     }
 
@@ -415,8 +443,12 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
             let m = await runMirror()
             r.nas = m
         }
+        if !extraBackups.filter(\.enabled).isEmpty, !cancelRequested, r.error == nil || r.copied > 0 {
+            r.extras = await runExtraBackups()
+        }
         lastResult = r
         syncing = false
+        Notifier.syncFinished(r)
         rescan()
         onSyncFinished?(r)
         return r
@@ -438,7 +470,6 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
 
     private func runMirror() async -> MirrorResult {
         guard let target = nasTarget else { return MirrorResult(error: "No NAS folder set up") }
-        let fm = FileManager.default
         info("NAS: connecting to \(target.label)…")
         let nasDir: URL
         do { nasDir = try await target.resolveFolder(allowUI: true) } catch {
@@ -451,7 +482,16 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
         }
         defer { lock.release() }
 
-        // Work out what the NAS is missing (same relative path + same size = already there).
+        let r = await copyTree(to: nasDir, label: "NAS", include: { _ in true })
+        lastMirror = r
+        return r
+    }
+
+    /// Copies the local library into `dir` (same relative paths), skipping what's already there with the same size.
+    /// Never deletes anything at the destination. With `verifyChecksums`, every copy is read back and its SHA-256
+    /// compared with the library's fingerprint.
+    func copyTree(to dir: URL, label: String, include: @escaping @Sendable (String) -> Bool) async -> MirrorResult {
+        let fm = FileManager.default
         let local = destination.standardizedFileURL
         let work: [(src: URL, dst: URL, rel: String, size: Int64)] = await Task.detached {
             var out: [(URL, URL, String, Int64)] = []
@@ -462,7 +502,8 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
                 let size = Int64(v.fileSize ?? 0)
                 guard size > 0 else { continue }
                 let rel = String(url.standardizedFileURL.path.dropFirst(local.path.count + 1))
-                let dst = nasDir.appendingPathComponent(rel)
+                guard include(rel) else { continue }
+                let dst = dir.appendingPathComponent(rel)
                 let have = ((try? fm.attributesOfItem(atPath: dst.path))?[.size] as? NSNumber)?.int64Value
                 if have != size { out.append((url, dst, rel, size)) }
             }
@@ -471,53 +512,190 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
 
         var result = MirrorResult()
         let total = work.reduce(Int64(0)) { $0 + $1.size }
-        if work.isEmpty { ok("NAS: already up to date (\(target.label))"); lastMirror = result; return result }
-        if let free = (try? nasDir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+        if work.isEmpty { ok("\(label): already up to date"); return result }
+        if let free = (try? dir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
             .volumeAvailableCapacityForImportantUsage, free > 0, total > free {
-            let msg = "NAS: not enough space (need \(fmtBytes(total)), \(fmtBytes(free)) free)"
+            let msg = "\(label): not enough space (need \(fmtBytes(total)), \(fmtBytes(free)) free)"
             err(msg); return MirrorResult(error: msg)
         }
-        progress = SyncProgress(phase: "Copying to NAS", total: work.count, bytesTotal: total)
-        info("NAS: copying \(work.count) file(s), \(fmtBytes(total)) → \(target.label)")
+        progress = SyncProgress(phase: "Copying to \(label)", total: work.count, bytesTotal: total)
+        info("\(label): copying \(work.count) file(s), \(fmtBytes(total))\(verifyChecksums ? ", verifying checksums" : "")")
+        let store = checksums(for: local)
+        let verify = verifyChecksums
 
         var consecutive = 0
         for (i, w) in work.enumerated() {
-            if cancelRequested { warn("NAS: cancelled."); break }
+            if cancelRequested { warn("\(label): cancelled."); break }
             if consecutive >= 3 {
-                result.error = "NAS stopped responding (3 files in a row failed). Check the network / that the share is mounted, then run Copy to NAS again."
+                result.error = "\(label) stopped responding (3 files in a row failed). Check that it's connected, then try again."
                 err(result.error!); break
             }
             progress.index = i + 1
             progress.currentName = w.rel
             var lastErr = ""
             var good = false
+            let expected = store[w.rel]
             for (attempt, delay) in [0, 3, 10].enumerated() {
                 if delay > 0 { try? await Task.sleep(nanoseconds: UInt64(delay) * 1_000_000_000) }
                 do {
-                    try await Task.detached {
+                    let fresh: String? = try await Task.detached { () -> String? in
                         try fm.createDirectory(at: w.dst.deletingLastPathComponent(), withIntermediateDirectories: true)
                         let tmp = w.dst.deletingLastPathComponent().appendingPathComponent(".r5sync-partial-\(UUID().uuidString)")
                         defer { try? fm.removeItem(at: tmp) }
                         try fm.copyItem(at: w.src, to: tmp)
                         let got = ((try? fm.attributesOfItem(atPath: tmp.path))?[.size] as? NSNumber)?.int64Value ?? -1
-                        guard got == w.size else { throw SyncError("size mismatch on NAS (\(got) vs \(w.size))") }
+                        guard got == w.size else { throw SyncError("size mismatch (\(got) vs \(w.size))") }
+                        var computed: String?
+                        if verify {
+                            let want = try expected ?? ChecksumStore.sha256(w.src)
+                            let have = try ChecksumStore.sha256(tmp)
+                            guard have == want else { throw SyncError("checksum mismatch after copy") }
+                            computed = expected == nil ? want : nil
+                        }
                         if fm.fileExists(atPath: w.dst.path) { try fm.removeItem(at: w.dst) }
                         try fm.moveItem(at: tmp, to: w.dst)
+                        return computed
                     }.value
+                    if let fresh { store.set(w.rel, fresh) }
                     good = true
-                    if attempt > 0 { ok("NAS: \(w.rel) succeeded on retry \(attempt)") }
+                    if attempt > 0 { ok("\(label): \(w.rel) succeeded on retry \(attempt)") }
                     break
                 } catch { lastErr = error.localizedDescription }
             }
             if good { result.copied += 1; result.bytes += w.size; consecutive = 0 }
-            else { result.failed += 1; result.failedFiles.append(w.rel); consecutive += 1; err("NAS: \(w.rel) failed: \(lastErr)") }
+            else { result.failed += 1; result.failedFiles.append(w.rel); consecutive += 1; err("\(label): \(w.rel) failed: \(lastErr)") }
             progress.bytesDone += w.size
-            eventSink?("nas_file", ["index": i + 1, "total": work.count, "name": w.rel, "ok": good])
+            eventSink?("nas_file", ["index": i + 1, "total": work.count, "name": w.rel, "ok": good, "target": label])
         }
-        let summary = "NAS: \(result.copied) copied, \(result.failed) failed (\(fmtBytes(Int64(progress.bytesPerSecond)))/s)"
+        store.save()
+        let summary = "\(label): \(result.copied) copied, \(result.failed) failed (\(fmtBytes(Int64(progress.bytesPerSecond)))/s)"
         if result.failed > 0 || result.error != nil { warn(summary) } else { ok(summary) }
-        lastMirror = result
         return result
+    }
+
+    // MARK: Extra backup folders
+
+    /// Copies the library into every enabled extra backup folder (Google Drive, iCloud Drive, a disk…).
+    func runExtraBackups() async -> [String: MirrorResult] {
+        var out: [String: MirrorResult] = [:]
+        for b in extraBackups where b.enabled && !cancelRequested {
+            let dir = URL(fileURLWithPath: b.path, isDirectory: true)
+            do { try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) } catch {
+                err("\(b.label): can't write there (\(error.localizedDescription))")
+                out[b.path] = MirrorResult(error: error.localizedDescription); continue
+            }
+            let mode = b.mode
+            let r = await copyTree(to: dir, label: b.label, include: { rel in
+                mode == .everything || rel.contains("/Edits/") || rel.contains("/Exports/")
+            })
+            out[b.path] = r
+        }
+        return out
+    }
+
+    /// "Back up now": NAS (if set up) plus every extra folder.
+    func backupNow() async -> SyncResult {
+        guard !syncing else { return SyncResult(error: "A sync is already running") }
+        syncing = true; syncRunID += 1; cancelRequested = false
+        var r = SyncResult()
+        if nasTarget != nil && nasEnabled { r.nas = await runMirror() }
+        r.extras = await runExtraBackups()
+        lastResult = r
+        syncing = false
+        Notifier.backupFinished(r)
+        Task { await checkSafety() }
+        return r
+    }
+
+    // MARK: Safe to format
+
+    /// Is each file on each card already on the Mac (and on the NAS, if set up)? Matched by name + size in the
+    /// shoot's date folder. Never mounts or prompts: the NAS is only checked when it's already connected.
+    func checkSafety() async {
+        guard !checkingSafety else { return }
+        checkingSafety = true
+        defer { checkingSafety = false }
+        let local = destination
+        let byDate = organizeByDate
+        let nasRoot: URL? = nasTarget.flatMap { t in
+            t.mountedRoot().map { t.subpath.isEmpty ? $0 : $0.appendingPathComponent(t.subpath, isDirectory: true) }
+        }
+        for src in sources where src.isReady {
+            guard let files = listings[src.id] else { continue }
+            let status: SafeStatus = await Task.detached {
+                let fm = FileManager.default
+                var st = SafeStatus(nasChecked: nasRoot != nil)
+                var seen = Set<String>()
+                for f in files {
+                    let key = "\(f.name)|\(f.size)"
+                    guard seen.insert(key).inserted else { continue }   // second card's copy of the same shot
+                    st.total += 1
+                    let day = byDate ? (f.date.map { SyncEngine.dayFormat.string(from: $0) } ?? "Undated") + "/" : ""
+                    func has(_ root: URL) -> Bool {
+                        let base = (f.name as NSString).deletingPathExtension, ext = (f.name as NSString).pathExtension
+                        for n in 1...5 {
+                            let name = n == 1 ? f.name : "\(base) (\(n))" + (ext.isEmpty ? "" : ".\(ext)")
+                            guard let a = try? fm.attributesOfItem(atPath: root.appendingPathComponent(day + name).path) else { return false }
+                            if (a[.size] as? NSNumber)?.int64Value == f.size { return true }
+                        }
+                        return false
+                    }
+                    let mac = has(local), nas = nasRoot.map(has) ?? false
+                    if mac { st.onMac += 1 }
+                    if nas { st.onNAS += 1 }
+                    if mac && nas { st.onBoth += 1 }
+                    if !mac && !nas { st.missingCount += 1; if st.missing.count < 10 { st.missing.append(f.name) } }
+                }
+                return st
+            }.value
+            safety[src.id] = status
+        }
+    }
+
+    // MARK: Verify
+
+    /// Re-reads every library file (and optionally its NAS copy) and compares SHA-256 with the fingerprints taken at
+    /// import. Files imported before fingerprints existed get one now.
+    func verifyLibrary(nas: Bool) async -> [String: Any] {
+        guard !syncing else { return ["error": "A sync is running"] }
+        syncing = true; syncRunID += 1; cancelRequested = false
+        defer { syncing = false }
+        let local = destination.standardizedFileURL
+        let store = checksums(for: local)
+        var nasDir: URL?
+        if nas, let t = nasTarget { nasDir = try? await t.resolveFolder(allowUI: true) }
+        let files: [(URL, String)] = await Task.detached {
+            var out: [(URL, String)] = []
+            let fm = FileManager.default
+            guard let e = fm.enumerator(at: local, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) else { return [] }
+            for case let u as URL in e where (try? u.resourceValues(forKeys: [.isRegularFileKey]))?.isRegularFile == true {
+                out.append((u, String(u.standardizedFileURL.path.dropFirst(local.path.count + 1))))
+            }
+            return out.sorted { $0.1 < $1.1 }
+        }.value
+        progress = SyncProgress(phase: nasDir == nil ? "Verifying library" : "Verifying library and NAS", total: files.count)
+        info("Verify: checking \(files.count) file(s)\(nasDir == nil ? "" : " and their NAS copies")…")
+        var ok = 0, added = 0, bad: [String] = [], nasBad: [String] = [], nasMissing = 0
+        for (i, (u, rel)) in files.enumerated() {
+            if cancelRequested { break }
+            progress.index = i + 1; progress.currentName = rel
+            let nasURL = nasDir?.appendingPathComponent(rel)
+            let (h, nh): (String?, String?) = await Task.detached {
+                (try? ChecksumStore.sha256(u), nasURL.flatMap { FileManager.default.fileExists(atPath: $0.path) ? try? ChecksumStore.sha256($0) : "missing" })
+            }.value
+            guard let h else { bad.append(rel); continue }
+            if let want = store[rel] { if want == h { ok += 1 } else { bad.append(rel); err("Verify: \(rel) has changed since import (checksum mismatch)") } }
+            else { store.set(rel, h); added += 1 }
+            if let nh {
+                if nh == "missing" { nasMissing += 1 } else if nh != h { nasBad.append(rel); err("Verify: NAS copy of \(rel) differs") }
+            }
+        }
+        store.save()
+        let summary = "Verify: \(ok) match, \(added) fingerprinted now, \(bad.count) changed or unreadable" +
+            (nasDir == nil ? "" : ", NAS: \(nasBad.count) differ, \(nasMissing) missing")
+        if bad.isEmpty && nasBad.isEmpty { self.ok(summary) } else { warn(summary) }
+        return ["matched": ok, "fingerprinted": added, "changed": bad, "nas_checked": nasDir != nil,
+                "nas_different": nasBad, "nas_missing": nasMissing, "summary": summary]
     }
 
     private func runSync(range: DateRange) async -> SyncResult {
@@ -590,6 +768,7 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
 
         let p = progress
         let mins = Date().timeIntervalSince(p.started) / 60
+        checksums(for: syncDest.standardizedFileURL).save()
         let summary = "Done: \(p.copied) copied, \(p.failed) failed (\(String(format: "%.1f", mins)) min, \(fmtBytes(Int64(p.bytesPerSecond)))/s)"
         if p.failed > 0 { warn(summary + " — press Sync again to retry failures.") } else { ok(summary) }
         NSSound(named: p.failed > 0 ? "Basso" : "Glass")?.play()
@@ -622,6 +801,13 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
                 try fm.moveItem(at: got, to: item.target)
                 if let d = f.date {
                     try? fm.setAttributes([.creationDate: d, .modificationDate: d], ofItemAtPath: item.target.path)
+                }
+                // Fingerprint the new file (fast on local disk) so later backups and `verify` can prove it's intact.
+                let root = syncDest.standardizedFileURL
+                let target = item.target.standardizedFileURL
+                let store = checksums(for: root)
+                if let h = try? await Task.detached(operation: { try ChecksumStore.sha256(target) }).value {
+                    store.set(String(target.path.dropFirst(root.path.count + 1)), h)
                 }
                 if attempt > 0 { ok("\(f.name) succeeded on retry \(attempt)") }
                 return true
@@ -674,12 +860,13 @@ struct SyncResult {
     var error: String?
     var cancelled = false
     var nas: MirrorResult?
+    var extras: [String: MirrorResult] = [:]
 
     var json: [String: Any] {
         ["copied": copied, "failed": failed, "failed_files": failedFiles, "bytes": bytes,
          "seconds": Int(seconds), "cancelled": cancelled, "error": error ?? NSNull(),
          "ok": error == nil && failed == 0 && !cancelled && (nas.map { $0.error == nil && $0.failed == 0 } ?? true),
-         "nas": nas?.json ?? NSNull()]
+         "nas": nas?.json ?? NSNull(), "backups": extras.mapValues(\.json)]
     }
 }
 
@@ -704,7 +891,8 @@ extension SyncEngine {
             return ["id": s.id, "name": s.displayName, "kind": s.kind == .camera ? "camera" : "card",
                     "ready": s.isReady, "detail": s.detail,
                     "files": st?.files ?? NSNull(), "bytes": st?.bytes ?? NSNull(),
-                    "new_files": st?.newFiles ?? NSNull(), "new_bytes": st?.newBytes ?? NSNull()]
+                    "new_files": st?.newFiles ?? NSNull(), "new_bytes": st?.newBytes ?? NSNull(),
+                    "duplicates": st?.duplicates ?? 0, "safety": safety[s.id]?.json ?? NSNull()]
         }
         let settled = enumeratedLocalDevices && Date().timeIntervalSince(startedAt) > 3 && !scanning && sources.allSatisfy { $0.isReady && stats[$0.id] != nil }
         return ["sources": srcs,
@@ -715,6 +903,10 @@ extension SyncEngine {
                 "nas": ["enabled": nasEnabled, "share_url": nasTarget?.shareURL.absoluteString ?? NSNull(),
                         "subpath": nasTarget?.subpath ?? "", "mounted_at": nasTarget?.mountedRoot()?.path ?? NSNull(),
                         "status": nasStatusText, "last_result": lastMirror?.json ?? NSNull()] as [String: Any],
+                "backups": extraBackups.map { ["path": $0.path, "mode": $0.mode.rawValue, "enabled": $0.enabled, "label": $0.label] },
+                "backup_suggestions": ExtraBackup.suggestions(),
+                "verify_checksums": verifyChecksums, "notifications": Notifier.enabled,
+                "fingerprints": checksums(for: destination.standardizedFileURL).count,
                 "scanning": scanning, "syncing": syncing, "settled": settled,
                 "diagnosis": diagnosis ?? NSNull(), "log_file": SyncEngine.logURL.path]
     }

@@ -63,7 +63,8 @@ struct StylePreset: Codable, Identifiable, Equatable {
     }
 
     static var json: [String: Any] {
-        ["model": ClaudeClient.model, "models": ClaudeClient.models.map { ["id": $0.0, "name": $0.1] },
+        ["model": ClaudeClient.model, "small_model": ClaudeClient.smallModel, "spend": Spend.json,
+         "models": ClaudeClient.models.map { ["id": $0.0, "name": $0.1] },
          "configured": ClaudeClient.isConfigured, "house_style": houseStyle,
          "presets": allPresets.map { ["name": $0.name, "instruction": $0.instruction,
                                       "reference": $0.referencePath.map { $0 as Any } ?? NSNull(), "built_in": $0.builtIn] as [String: Any] },
