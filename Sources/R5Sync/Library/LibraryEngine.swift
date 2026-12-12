@@ -1,0 +1,681 @@
+import Foundation
+import AppKit
+import Vision
+
+struct LibraryJob {
+    var kind: String          // thumbnails | curate | ai-curate | export | ai-edit | xmp
+    var title: String
+    var index = 0
+    var total = 0
+    var current = ""
+    var failed = 0
+    var started = Date()
+    var costUSD = 0.0
+
+    var json: [String: Any] {
+        ["kind": kind, "title": title, "index": index, "total": total, "current": current, "failed": failed,
+         "seconds": Int(Date().timeIntervalSince(started)), "cost_usd": (costUSD * 100).rounded() / 100]
+    }
+}
+
+struct ExportOptions: Codable {
+    var maxPixel: Int? = 2048          // nil = full size
+    var format: OutputFormat = .jpeg
+    var quality: Double = 0.85
+    var fromRAW = false                // false = camera's embedded JPEG (fast); true = render the RAW
+    var folderName: String { maxPixel.map { "\($0)px" } ?? "full" }
+}
+
+struct AIEditOptions: Codable {
+    var instruction = ""
+    var preset: String? = nil          // name of a StylePreset to apply (its instruction + reference)
+    var referencePath: String? = nil   // library photo whose look to match
+    var consistentLook = true          // bulk: tell Claude the photos are one shoot
+    var maxPixel: Int? = nil           // nil = full resolution output
+    var format: OutputFormat = .jpeg
+    var quality: Double = 0.9
+}
+
+/// Browsing, curation and post-processing for the synced library. Owns the catalog and runs one job at a time.
+@MainActor
+final class LibraryEngine: ObservableObject {
+    private(set) var catalog: Catalog
+    @Published private(set) var revision = 0            // bumps whenever records change (drives the UI)
+    @Published private(set) var job: LibraryJob?
+    @Published private(set) var lastJob: LibraryJob?
+    @Published private(set) var lastMessage: String?
+    private var cancelRequested: Bool {
+        get { cancelToken.cancelled }
+        set { cancelToken.cancelled = newValue }
+    }
+    private let cancelToken = CancelToken()
+    weak var log: SyncEngine?
+
+    // Settings (shared defaults with the sync engine)
+    @Published var autoThumbnails: Bool { didSet { SyncEngine.defaults.set(autoThumbnails, forKey: "autoThumbnails") } }
+    @Published var autoCurate: Bool { didSet { SyncEngine.defaults.set(autoCurate, forKey: "autoCurate") } }
+    @Published var autoAICurate: Bool { didSet { SyncEngine.defaults.set(autoAICurate, forKey: "autoAICurate") } }
+
+    init(root: URL) {
+        let d = SyncEngine.defaults
+        autoThumbnails = d.object(forKey: "autoThumbnails") as? Bool ?? true
+        autoCurate = d.object(forKey: "autoCurate") as? Bool ?? true
+        autoAICurate = d.object(forKey: "autoAICurate") as? Bool ?? false
+        catalog = Catalog(root: root)
+    }
+
+    var root: URL { catalog.root }
+    var busy: Bool { job != nil }
+
+    func setRoot(_ url: URL) {
+        guard url.standardizedFileURL != catalog.root.standardizedFileURL else { return }
+        catalog = Catalog(root: url)
+        refresh()
+    }
+
+    /// Re-reads the library folder (new originals, removed files).
+    func refresh() {
+        Task { await runRefresh() }
+    }
+
+    func records(folder: String?, filter: LibraryFilter) -> [PhotoRecord] { catalog.sorted(folder: folder, filter: filter) }
+
+    func thumbURL(_ rel: String) -> URL { ThumbnailCache.thumbURL(root: root, rel: rel) }
+    func previewURL(_ rel: String) -> URL { ThumbnailCache.previewURL(root: root, rel: rel) }
+    func originalURL(_ rel: String) -> URL { catalog.url(for: rel) }
+
+    // MARK: Flags
+
+    func setFlag(_ flag: UserFlag, for rels: [String]) {
+        for r in rels { catalog.update(r) { $0.flag = flag } }
+        catalog.save()
+        revision += 1
+    }
+
+    // MARK: After sync
+
+    func afterSync(copied: Int) {
+        guard copied > 0 else { return }
+        Task {
+            await runRefresh()
+            if autoCurate || autoAICurate { await curate(folder: nil, ai: autoAICurate, onlyNew: true) }
+            else if autoThumbnails { await buildThumbnails(rels: nil) }
+        }
+    }
+
+    private func runRefresh() async {
+        let c = catalog
+        await Task.detached { c.scan() }.value
+        revision += 1
+    }
+
+    func cancel() { if job != nil { cancelRequested = true; say("Cancelling after the current photo…") } }
+
+    // MARK: Job plumbing
+
+    private func begin(_ kind: String, _ title: String, total: Int) -> Bool {
+        guard job == nil else { say("Another library job is running"); return false }
+        cancelRequested = false
+        job = LibraryJob(kind: kind, title: title, total: total)
+        say(title)
+        return true
+    }
+
+    private func finish(_ summary: String) {
+        lastJob = job
+        job = nil
+        catalog.save()
+        revision += 1
+        say(summary)
+    }
+
+    private func say(_ s: String) {
+        lastMessage = s
+        log?.info("Library: " + s)
+    }
+
+    /// Runs `work` over items with limited parallelism, updating job progress.
+    private func forEach<T: Sendable>(_ items: [T], width: Int, name: (T) -> String,
+                                      _ work: @escaping @Sendable (T) async throws -> Void) async {
+        let named = items.map { (name($0), $0) }
+        let token = cancelToken
+        await withTaskGroup(of: (String, String?).self) { group in
+            var it = named.makeIterator()
+            func addNext() -> Bool {
+                guard !token.cancelled, let (n, next) = it.next() else { return false }
+                group.addTask {
+                    do { try await work(next); return (n, nil) } catch { return (n, error.localizedDescription) }
+                }
+                return true
+            }
+            for _ in 0..<width { if !addNext() { break } }
+            while let (n, error) = await group.next() {
+                await MainActor.run { self.progressed(n, error) }
+                _ = addNext()
+            }
+        }
+    }
+
+    private func progressed(_ n: String, _ error: String?) {
+        job?.index += 1
+        job?.current = n
+        if let error { job?.failed += 1; log?.warn("Library: \(n): \(error)") }
+        if (job?.index ?? 0) % 25 == 0 { revision += 1 }
+    }
+
+    // MARK: Thumbnails
+
+    @discardableResult
+    func buildThumbnails(rels: [String]?, force: Bool = false) async -> Int {
+        await runRefresh()
+        let root = self.root
+        let todo = (rels ?? catalog.records.keys.sorted()).filter { force || !ThumbnailCache.exists(root: root, rel: $0) }
+        guard !todo.isEmpty else { return 0 }
+        guard begin("thumbnails", "Building thumbnails for \(todo.count) photo(s)…", total: todo.count) else { return 0 }
+        await forEach(todo, width: 4, name: { $0 }) { rel in
+            try ThumbnailCache.build(root: root, rel: rel, force: force)
+        }
+        let made = (job?.index ?? 0) - (job?.failed ?? 0)
+        finish("Thumbnails ready (\(made) built)")
+        return made
+    }
+
+    // MARK: Curation
+
+    /// Local curation, optionally followed by Claude. `folder` nil = every day folder.
+    func curate(folder: String?, ai: Bool, onlyNew: Bool = false) async {
+        await buildThumbnails(rels: nil)
+        let root = self.root
+        let fpDir = catalog.metaDir.appendingPathComponent("fp", isDirectory: true)
+        try? FileManager.default.createDirectory(at: fpDir, withIntermediateDirectories: true)
+        let all = catalog.sorted(folder: folder, filter: .all) + catalog.sorted(folder: folder, filter: .hidden)
+        let needAnalysis = all.filter { ($0.analysis?.version ?? 0) < PhotoAnalysis.currentVersion || !FileManager.default.fileExists(atPath: Self.fpURL(fpDir, $0.rel).path) }
+        if onlyNew && needAnalysis.isEmpty && !ai { return }
+
+        if !needAnalysis.isEmpty {
+            guard begin("curate", "Analyzing \(needAnalysis.count) photo(s) on this Mac…", total: needAnalysis.count) else { return }
+            let results = ResultBox()
+            await forEach(needAnalysis.map(\.rel), width: 3, name: { $0 }) { rel in
+                let m = try Curator.analyze(previewURL: ThumbnailCache.previewURL(root: root, rel: rel))
+                if let fp = m.featurePrint, let d = Curator.archive(fp) {
+                    try? FileManager.default.createDirectory(at: Self.fpURL(fpDir, rel).deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try? d.write(to: Self.fpURL(fpDir, rel))
+                }
+                await results.set(rel, m.analysis)
+            }
+            for (rel, a) in await results.all { catalog.update(rel) { $0.analysis = a } }
+            finish("Analysis done")
+        }
+
+        // Decide per day folder (one shoot = one batch).
+        let byFolder = Dictionary(grouping: catalog.records.values.filter { folder == nil || $0.folder == folder }, by: \.folder)
+        var hidden = 0, best = 0, groups = 0
+        for (_, recs) in byFolder {
+            let sorted = recs.filter { $0.analysis != nil }
+                .sorted { ($0.captureDate ?? .distantPast, $0.rel) < ($1.captureDate ?? .distantPast, $1.rel) }
+            let items = sorted.map { r in
+                (rel: r.rel, date: r.captureDate, a: r.analysis!,
+                 fp: (try? Data(contentsOf: Self.fpURL(fpDir, r.rel))).flatMap(Curator.unarchive))
+            }
+            let decisions = Curator.decide(items)
+            groups += Set(decisions.values.map(\.group)).count
+            for (rel, d) in decisions {
+                catalog.update(rel) { r in
+                    r.auto = d.verdict; r.score = (d.score * 10).rounded() / 10
+                    r.groupID = d.group
+                }
+                if d.verdict.hides { hidden += 1 }
+                if d.verdict == .best { best += 1 }
+            }
+        }
+        catalog.save()
+        revision += 1
+        say("Curated: \(best) best-of-set, \(hidden) hidden (blurry/unusable), \(groups) moments")
+        if ai { await aiCurate(folder: folder) }
+    }
+
+    nonisolated static func fpURL(_ dir: URL, _ rel: String) -> URL { dir.appendingPathComponent(rel + ".fp") }
+
+    /// Cost estimate for AI curation of a folder (or all).
+    func aiCurateEstimate(folder: String?) -> (images: Int, usd: Double) {
+        let recs = catalog.records.values.filter { (folder == nil || $0.folder == folder) && !$0.isHidden }
+        let n = recs.count
+        return (n, ClaudeClient.estimateUSD(images: n, pixelsLongEdge: 768, outputTokensEach: 150)
+                   + ClaudeClient.estimateUSD(images: min(40, n / 3), pixelsLongEdge: 512, outputTokensEach: 50))
+    }
+
+    /// Claude ranks each burst / near-duplicate group and picks the best of the set.
+    func aiCurate(folder: String?) async {
+        guard let auth = ClaudeClient.resolveAuth() else { say("Add a Claude API key in Settings to use AI curation"); return }
+        let client = ClaudeClient(auth: auth)
+        let root = self.root
+        let recs = catalog.records.values.filter { (folder == nil || $0.folder == folder) && !$0.isHidden && $0.groupID != nil }
+        let groups = Dictionary(grouping: recs) { "\($0.folder)#\($0.groupID!)" }
+        let multi = groups.values.filter { $0.count >= 2 }.map { $0.sorted { ($0.score ?? 0) > ($1.score ?? 0) } }
+        guard begin("ai-curate", "Claude is reviewing \(multi.count) group(s) of similar shots…", total: multi.count + 1) else { return }
+
+        let system = Self.withHouseStyle(AISettings.prompt("curate", default: Self.curateSystem))
+        let groupSchema: [String: Any] = [
+            "type": "object", "additionalProperties": false, "required": ["ranking"],
+            "properties": ["ranking": ["type": "array", "items": [
+                "type": "object", "additionalProperties": false, "required": ["id", "rank", "keep", "note"],
+                "properties": ["id": ["type": "string"], "rank": ["type": "integer"],
+                               "keep": ["type": "boolean", "description": "false if the frame has a real defect (missed focus, closed eyes, blur)"],
+                               "note": ["type": "string"]]]]],
+        ]
+        let results = AIResults()
+        // Second opinion on auto-hidden frames: rescue intentional motion blur, unique moments, artistic shots.
+        let hiddenAuto = catalog.records.values.filter { (folder == nil || $0.folder == folder) && $0.flag == .none && ($0.auto?.hides ?? false) }
+            .sorted { $0.rel < $1.rel }
+        let rescueSchema: [String: Any] = [
+            "type": "object", "additionalProperties": false, "required": ["verdicts"],
+            "properties": ["verdicts": ["type": "array", "items": [
+                "type": "object", "additionalProperties": false, "required": ["id", "keep", "note"],
+                "properties": ["id": ["type": "string"], "keep": ["type": "boolean"], "note": ["type": "string"]]]]],
+        ]
+        let rescued = RescueBox()
+        for chunk in stride(from: 0, to: hiddenAuto.count, by: 8).map({ Array(hiddenAuto[$0..<min($0 + 8, hiddenAuto.count)]) }) where !cancelRequested {
+            job?.current = "Second opinion on \(hiddenAuto.count) auto-hidden frame(s)"
+            var parts: [ClaudeClient.ImagePart] = []; var ids: [String: String] = [:]
+            for (i, r) in chunk.enumerated() {
+                let id = "h\(i + 1)"; ids[id] = r.rel
+                if let jpg = ClaudeClient.jpeg(from: ThumbnailCache.previewURL(root: root, rel: r.rel), maxPixel: 768) {
+                    parts.append(.init(label: "Photo id \(id) — auto-flagged as \(r.auto?.label ?? "?")", jpeg: jpg))
+                }
+            }
+            do {
+                let (json, usage) = try await client.structured(
+                    system: system, images: parts,
+                    prompt: "These frames were automatically hidden as blurry or unusable. For each, decide if a photographer would still keep it (intentional motion blur that conveys movement, a unique moment, an artistic frame). keep=true only when it is genuinely worth keeping.",
+                    schema: rescueSchema, effort: "low")
+                await results.cost(usage)
+                for v in json["verdicts"] as? [[String: Any]] ?? [] {
+                    guard let id = v["id"] as? String, let rel = ids[id], v["keep"] as? Bool == true else { continue }
+                    await rescued.add(rel, v["note"] as? String ?? "")
+                }
+            } catch { log?.warn("Library: second-opinion step failed: \(error.localizedDescription)") }
+        }
+        for (rel, note) in await rescued.items {
+            catalog.update(rel) { r in r.auto = .keep; r.ai = AIReview(rank: nil, bestOfSet: false, note: "Rescued: " + note) }
+        }
+
+        await forEach(multi, width: 3, name: { "\($0.first!.folder) · \($0.count) similar" }) { group in
+            let members = Array(group.prefix(8))
+            var parts: [ClaudeClient.ImagePart] = []
+            var ids: [String: String] = [:]
+            for (i, r) in members.enumerated() {
+                let id = "p\(i + 1)"
+                ids[id] = r.rel
+                if let jpg = ClaudeClient.jpeg(from: ThumbnailCache.previewURL(root: root, rel: r.rel), maxPixel: 768) {
+                    parts.append(.init(label: "Photo id \(id) (\(r.exposureSummary ?? ""))", jpeg: jpg))
+                }
+            }
+            let (json, usage) = try await client.structured(
+                system: system, images: parts,
+                prompt: "These \(parts.count) photos are a burst / near-duplicates of one moment. Rank all of them, 1 = the keeper.",
+                schema: groupSchema, effort: "low")
+            for item in json["ranking"] as? [[String: Any]] ?? [] {
+                guard let id = item["id"] as? String, let rel = ids[id] else { continue }
+                await results.add(rel, AIReview(rank: item["rank"] as? Int, bestOfSet: false,
+                                                note: item["note"] as? String ?? ""),
+                                  keep: item["keep"] as? Bool ?? true)
+            }
+            await results.cost(usage)
+        }
+        // Apply group rankings: Claude's #1 becomes the group pick.
+        for (rel, review) in await results.reviews {
+            catalog.update(rel) { r in
+                r.ai = review
+                if r.auto != .best || review.rank != 1 {
+                    if review.rank == 1 { r.auto = .groupPick } else if r.auto == .groupPick || r.auto == .best { r.auto = .similar }
+                }
+            }
+        }
+        job?.costUSD = await results.usd
+
+        // Best of set among group winners + singletons.
+        if !cancelRequested {
+            job?.current = "Choosing the best of the set"
+            let candidates = catalog.records.values
+                .filter { (folder == nil || $0.folder == folder) && !$0.isHidden && ($0.auto == .groupPick || $0.auto == .best || $0.auto == .keep) }
+                .sorted { ($0.score ?? 0) > ($1.score ?? 0) }.prefix(40)
+            var parts: [ClaudeClient.ImagePart] = []
+            var ids: [String: String] = [:]
+            for (i, r) in candidates.enumerated() {
+                let id = "c\(i + 1)"; ids[id] = r.rel
+                if let jpg = ClaudeClient.jpeg(from: ThumbnailCache.previewURL(root: root, rel: r.rel), maxPixel: 512) {
+                    parts.append(.init(label: "Photo id \(id)", jpeg: jpg))
+                }
+            }
+            let k = min(25, max(3, parts.count / 4))
+            let bestSchema: [String: Any] = [
+                "type": "object", "additionalProperties": false, "required": ["best"],
+                "properties": ["best": ["type": "array", "items": [
+                    "type": "object", "additionalProperties": false, "required": ["id", "note"],
+                    "properties": ["id": ["type": "string"], "note": ["type": "string"]]]]],
+            ]
+            do {
+                let (json, usage) = try await client.structured(
+                    system: system, images: parts,
+                    prompt: "These are the strongest frames from each moment of the shoot. Choose the best \(k) — the ones a photographer would deliver or post. Order them best first.",
+                    schema: bestSchema, effort: "medium")
+                await results.cost(usage)
+                let chosen = (json["best"] as? [[String: Any]] ?? []).compactMap { item -> (String, String)? in
+                    guard let id = item["id"] as? String, let rel = ids[id] else { return nil }
+                    return (rel, item["note"] as? String ?? "")
+                }
+                let chosenSet = Set(chosen.map(\.0))
+                for r in candidates where r.auto == .best && !chosenSet.contains(r.rel) {
+                    catalog.update(r.rel) { $0.auto = .groupPick }
+                }
+                for (rel, note) in chosen {
+                    catalog.update(rel) { r in
+                        r.auto = .best
+                        var review = r.ai ?? AIReview(rank: 1, bestOfSet: true, note: note)
+                        review.bestOfSet = true
+                        if review.note.isEmpty || r.ai == nil { review.note = note }
+                        r.ai = review
+                    }
+                }
+            } catch {
+                log?.warn("Library: best-of-set step failed: \(error.localizedDescription)")
+            }
+            job?.index += 1
+        }
+        job?.costUSD = await results.usd
+        finish(String(format: "AI curation done (≈ $%.2f)", job?.costUSD ?? 0))
+    }
+
+    // MARK: Exports (smaller versions)
+
+    func export(rels: [String], options: ExportOptions) async {
+        let root = self.root
+        guard begin("export", "Exporting \(rels.count) photo(s) at \(options.folderName)…", total: rels.count) else { return }
+        let made = ResultBox2()
+        await forEach(rels, width: options.fromRAW ? 2 : 4, name: { $0 }) { rel in
+            let src = root.appendingPathComponent(rel)
+            let dir = src.deletingLastPathComponent().appendingPathComponent("Exports/\(options.folderName)", isDirectory: true)
+            let base = src.deletingPathExtension().lastPathComponent
+            let out = dir.appendingPathComponent("\(base).\(options.format.ext)")
+            let img = options.fromRAW
+                ? try Develop.render(src, recipe: EditRecipe(), maxPixel: options.maxPixel)
+                : try Develop.embeddedPreview(src, maxPixel: options.maxPixel)
+            try Develop.write(img, to: out, format: options.format, quality: options.quality, metadataFrom: src)
+            await made.add(rel, String(out.path.dropFirst(root.path.count + 1)))
+        }
+        for (rel, outRel) in await made.items {
+            catalog.update(rel) { r in if !r.exports.contains(outRel) { r.exports.append(outRel) } }
+        }
+        finish("Exported \((job?.index ?? 0) - (job?.failed ?? 0)) photo(s) to Exports/\(options.folderName)")
+    }
+
+    // MARK: AI edits
+
+    func aiEditEstimate(count: Int) -> Double { ClaudeClient.estimateUSD(images: count, pixelsLongEdge: 1568, outputTokensEach: 1500) }
+
+    nonisolated static let curateSystem = """
+    You are a professional photo editor culling a photographer's shoot. You see camera JPEG previews of RAW files. \
+    Judge like a picky pro: critical focus on the subject (eyes for people and animals), motion blur, expression and \
+    closed eyes, gesture and timing, composition and distracting elements. Exposure can be fixed later from the RAW, \
+    so weigh it lightly unless it is extreme. Notes are short and concrete (max 15 words).
+    """
+
+    static func withHouseStyle(_ system: String) -> String {
+        let h = AISettings.houseStyle.trimmingCharacters(in: .whitespacesAndNewlines)
+        return h.isEmpty ? system : system + "\n\nThe photographer's own guidance (always follow it): " + h
+    }
+
+    nonisolated static let editSystem = """
+    You are an expert photo retoucher developing RAW files. You receive the camera's JPEG rendering of a RAW photo and \
+    return adjustments for a RAW development pipeline, relative to what you see (0 = no change). Ranges: exposure EV \
+    −3…3; temperature Kelvin shift −3000…3000 (positive warmer); tint −100…100 (positive magenta); contrast, highlights, \
+    shadows, whites, blacks, vibrance, saturation −100…100 (highlights negative recovers bright areas, shadows positive \
+    lifts dark areas); clarity, sharpening, noiseReduction, vignette 0…100; straighten degrees −15…15 (positive rotates \
+    counter-clockwise; use it only to level a visibly tilted horizon or architecture); crop x, y, width, height as fractions \
+    of the frame with origin at top-left — use {0,0,1,1} for no crop, crop only when it clearly helps or is requested, and \
+    keep the original aspect ratio unless asked otherwise. The RAW holds about 2 stops more highlight and shadow detail \
+    than the preview. Be tasteful and natural; never overcook. Summarize what you changed in one sentence.
+    """
+
+    nonisolated static var editSchema: [String: Any] {
+        let num: [String: Any] = ["type": "number"]
+        let keys = ["exposure", "temperature", "tint", "contrast", "highlights", "shadows", "whites", "blacks", "vibrance",
+                    "saturation", "clarity", "sharpening", "noiseReduction", "vignette", "straighten"]
+        var props: [String: Any] = Dictionary(uniqueKeysWithValues: keys.map { ($0, num) })
+        props["crop"] = ["type": "object", "additionalProperties": false, "required": ["x", "y", "width", "height"],
+                         "properties": ["x": num, "y": num, "width": num, "height": num]]
+        props["summary"] = ["type": "string"]
+        return ["type": "object", "additionalProperties": false, "required": keys + ["crop", "summary"], "properties": props]
+    }
+
+    /// Asks Claude for a recipe per photo and renders a NEW full-quality copy into <day>/Edits/. Originals are untouched.
+    func aiEdit(rels: [String], options: AIEditOptions) async {
+        guard let auth = ClaudeClient.resolveAuth() else { say("Add a Claude API key in Settings to use AI edits"); return }
+        let client = ClaudeClient(auth: auth)
+        let root = self.root
+        await buildThumbnails(rels: rels)
+        let preset = options.preset.flatMap(AISettings.preset(named:))
+        let instruction = [preset?.instruction, options.instruction]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            .joined(separator: " ")
+        let refRel = options.referencePath ?? preset?.referencePath
+        if let refRel { await buildThumbnails(rels: [refRel]) }
+        guard begin("ai-edit", "AI editing \(rels.count) photo(s)…", total: rels.count) else { return }
+        let refJPEG = refRel.flatMap { ClaudeClient.jpeg(from: ThumbnailCache.previewURL(root: root, rel: $0), maxPixel: 1024) }
+        let system = Self.withHouseStyle(AISettings.prompt("edit", default: Self.editSystem))
+        let made = ResultBox2()
+        let costs = AIResults()
+        let metas = Dictionary(uniqueKeysWithValues: rels.map { ($0, catalog[$0]?.exposureSummary ?? "") })
+        let count = rels.count
+        await forEach(rels, width: 2, name: { $0 }) { rel in
+            guard let jpg = ClaudeClient.jpeg(from: ThumbnailCache.previewURL(root: root, rel: rel), maxPixel: 1568, quality: 0.85) else {
+                throw SyncError("No preview")
+            }
+            var prompt = instruction.isEmpty
+                ? "Develop this photo so it looks its best: natural, balanced, true to the scene."
+                : "Edit request: \(instruction)"
+            if let m = metas[rel], !m.isEmpty { prompt += "\nCamera settings: \(m)." }
+            if refJPEG != nil {
+                prompt += "\nMatch the color grade, white balance, contrast and mood of the REFERENCE photo as closely as the adjustments allow (subject and framing will differ)."
+            }
+            if options.consistentLook && count > 1 {
+                prompt += "\nThis is one of \(count) photos from the same shoot being edited together; aim for a consistent look across them."
+            }
+            var images: [ClaudeClient.ImagePart] = []
+            if let refJPEG { images.append(.init(label: "REFERENCE photo (the look to match):", jpeg: refJPEG)) }
+            images.append(.init(label: "Photo to edit:", jpeg: jpg))
+            let (json, usage) = try await client.structured(system: system, images: images,
+                                                            prompt: prompt, schema: Self.editSchema, effort: "medium")
+            await costs.cost(usage)
+            let data = try JSONSerialization.data(withJSONObject: json)
+            let recipe = try JSONDecoder().decode(EditRecipe.self, from: data).clamped()
+            let summary = json["summary"] as? String ?? ""
+
+            let src = root.appendingPathComponent(rel)
+            let dir = src.deletingLastPathComponent().appendingPathComponent("Edits", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let base = src.deletingPathExtension().lastPathComponent
+            let out = Develop.nextFreeURL(dir: dir, base: base, suffix: "ai", ext: options.format.ext)
+            let img = try Develop.render(src, recipe: recipe, maxPixel: options.maxPixel)
+            try Develop.write(img, to: out, format: options.format, quality: options.quality, metadataFrom: src)
+            // Recipe sidecar: what was asked, what Claude chose — so the edit can be inspected or re-rendered.
+            let sidecar: [String: Any] = ["original": rel, "instruction": instruction, "model": ClaudeClient.model,
+                                          "preset": options.preset ?? NSNull(), "reference": refRel ?? NSNull(),
+                                          "summary": summary, "recipe": (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(recipe))) ?? [:],
+                                          "created": ISO8601DateFormatter().string(from: Date())]
+            let sidecarURL = out.deletingPathExtension().appendingPathExtension("json")
+            try JSONSerialization.data(withJSONObject: sidecar, options: [.prettyPrinted, .sortedKeys]).write(to: sidecarURL)
+            await made.add(rel, String(out.path.dropFirst(root.path.count + 1)))
+        }
+        for (rel, outRel) in await made.items { catalog.update(rel) { $0.edits.append(outRel) } }
+        job?.costUSD = await costs.usd
+        finish(String(format: "AI edited %d photo(s) → Edits/ (≈ $%.2f)", (job?.index ?? 0) - (job?.failed ?? 0), job?.costUSD ?? 0))
+    }
+
+    /// Re-renders an existing AI edit with a (possibly tweaked) recipe into another new copy.
+    func rerender(original rel: String, recipe: EditRecipe, format: OutputFormat = .jpeg) async throws -> String {
+        let root = self.root
+        let src = root.appendingPathComponent(rel)
+        let dir = src.deletingLastPathComponent().appendingPathComponent("Edits", isDirectory: true)
+        let base = src.deletingPathExtension().lastPathComponent
+        let out = Develop.nextFreeURL(dir: dir, base: base, suffix: "edit", ext: format.ext)
+        try await Task.detached {
+            let img = try Develop.render(src, recipe: recipe, maxPixel: nil)
+            try Develop.write(img, to: out, format: format, quality: 0.9, metadataFrom: src)
+        }.value
+        let outRel = String(out.path.dropFirst(root.path.count + 1))
+        catalog.update(rel) { $0.edits.append(outRel) }
+        catalog.save(); revision += 1
+        return outRel
+    }
+
+    // MARK: AI captions & keywords
+
+    func describe(rels: [String]) async {
+        guard let auth = ClaudeClient.resolveAuth() else { say("Add a Claude API key in Settings to use AI captions"); return }
+        let client = ClaudeClient(auth: auth)
+        let root = self.root
+        await buildThumbnails(rels: rels)
+        guard begin("describe", "Writing captions & keywords for \(rels.count) photo(s)…", total: rels.count) else { return }
+        let schema: [String: Any] = [
+            "type": "object", "additionalProperties": false, "required": ["caption", "keywords"],
+            "properties": ["caption": ["type": "string"], "keywords": ["type": "array", "items": ["type": "string"]]],
+        ]
+        let system = Self.withHouseStyle("You write concise, factual photo captions (one sentence) and 5–12 lowercase search keywords (subjects, activity, setting, colors, mood). No guessing names.")
+        let out = DescribeBox(); let costs = AIResults()
+        await forEach(rels, width: 4, name: { $0 }) { rel in
+            guard let jpg = ClaudeClient.jpeg(from: ThumbnailCache.previewURL(root: root, rel: rel), maxPixel: 768) else { throw SyncError("No preview") }
+            let (json, usage) = try await client.structured(system: system, images: [.init(label: "Photo:", jpeg: jpg)],
+                                                            prompt: "Caption and keywords for this photo.", schema: schema, effort: "low")
+            await costs.cost(usage)
+            await out.add(rel, json["caption"] as? String ?? "", json["keywords"] as? [String] ?? [])
+        }
+        for (rel, cap, kw) in await out.items { catalog.update(rel) { $0.caption = cap; $0.keywords = kw } }
+        job?.costUSD = await costs.usd
+        finish(String(format: "Captioned %d photo(s) (≈ $%.2f)", (job?.index ?? 0) - (job?.failed ?? 0), job?.costUSD ?? 0))
+    }
+
+    /// Text search over names, AI captions/keywords/notes, on-device tags, verdicts and dates.
+    func search(_ query: String, folder: String? = nil, filter: LibraryFilter = .all) -> [PhotoRecord] {
+        let terms = query.lowercased().split(separator: " ").map(String.init).filter { !$0.isEmpty }
+        let pool = filter == .hidden ? records(folder: folder, filter: .hidden)
+                                     : records(folder: folder, filter: filter) + (filter == .all ? records(folder: folder, filter: .hidden) : [])
+        guard !terms.isEmpty else { return pool }
+        return pool.filter { r in
+            var fields: [String] = [r.name, r.caption ?? "", r.ai?.note ?? ""]
+            fields.append(r.auto?.label ?? "")
+            fields.append(r.auto?.rawValue ?? "")
+            fields.append(r.exposureSummary ?? "")
+            fields.append(r.lens ?? "")
+            fields.append(contentsOf: r.keywords ?? [])
+            fields.append(contentsOf: r.analysis?.tags ?? [])
+            let hay = fields.joined(separator: " ").lowercased()
+            return terms.allSatisfy { hay.contains($0) }
+        }
+    }
+
+    // MARK: Lightroom / Capture One sidecars
+
+    /// Writes XMP sidecars (name.xmp) with star ratings: best 5, pick 4, keep 3, similar 2, hidden = rejected (−1).
+    func writeXMP(folder: String?) async {
+        let recs = catalog.records.values.filter { folder == nil || $0.folder == folder }
+        guard begin("xmp", "Writing ratings to \(recs.count) XMP sidecar(s)…", total: recs.count) else { return }
+        let root = self.root
+        await forEach(Array(recs), width: 4, name: \.rel) { r in
+            let rating: Int
+            if r.isHidden { rating = -1 } else if r.isBest { rating = 5 } else if r.isPick { rating = 4 }
+            else if r.auto == .similar { rating = 2 } else { rating = 3 }
+            let label = r.isBest ? "Green" : (r.isHidden ? "Red" : "")
+            func esc(_ t: String) -> String {
+                t.replacingOccurrences(of: "&", with: "&amp;").replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: "\"", with: "&quot;")
+            }
+            var body = ""
+            if let c = r.caption, !c.isEmpty {
+                body += "<dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">\(esc(c))</rdf:li></rdf:Alt></dc:description>"
+            }
+            let kws = (r.keywords ?? [])
+            if !kws.isEmpty {
+                body += "<dc:subject><rdf:Bag>" + kws.map { "<rdf:li>\(esc($0))</rdf:li>" }.joined() + "</rdf:Bag></dc:subject>"
+            }
+            let xmp = """
+            <x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="R5 Sync">
+             <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+              <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmp:Rating="\(rating)"\(label.isEmpty ? "" : " xmp:Label=\"\(label)\"")>\(body)</rdf:Description>
+             </rdf:RDF>
+            </x:xmpmeta>
+            """
+            let url = root.appendingPathComponent(r.rel).deletingPathExtension().appendingPathExtension("xmp")
+            try xmp.write(to: url, atomically: true, encoding: .utf8)
+        }
+        finish("Wrote XMP ratings (Lightroom/Capture One will pick them up on import or ‘Read metadata from file’)")
+    }
+
+    // MARK: JSON
+
+    func recordJSON(_ r: PhotoRecord) -> [String: Any] {
+        var j: [String: Any] = ["path": r.rel, "name": r.name, "folder": r.folder, "size": r.size,
+                                "flag": r.flag.rawValue, "hidden": r.isHidden, "pick": r.isPick, "best": r.isBest,
+                                "edits": r.edits, "exports": r.exports,
+                                "thumbnail": ThumbnailCache.exists(root: root, rel: r.rel) ? thumbURL(r.rel).path : NSNull()]
+        if let d = r.captureDate { j["captured"] = ISO8601DateFormatter().string(from: d) }
+        if let s = r.exposureSummary { j["exposure"] = s }
+        if let a = r.auto { j["auto"] = a.rawValue; j["auto_label"] = a.label }
+        if let s = r.score { j["score"] = s }
+        if let g = r.groupID { j["group"] = g }
+        if let c = r.caption { j["caption"] = c }
+        if let k = r.keywords { j["keywords"] = k }
+        if let t = r.analysis?.tags { j["tags"] = t }
+        if let ai = r.ai { j["ai"] = ["rank": ai.rank ?? NSNull(), "best_of_set": ai.bestOfSet, "note": ai.note] }
+        if let a = r.analysis {
+            j["analysis"] = ["sharpness": (a.focusSharpness * 100).rounded() / 100, "aesthetic": a.aesthetic ?? NSNull(),
+                             "faces": a.faceCount, "face_quality": a.faceQuality ?? NSNull(),
+                             "clipped_highlights": (a.clippedHighlights * 1000).rounded() / 1000]
+        }
+        return j
+    }
+
+    func summaryJSON() -> [String: Any] {
+        let recs = Array(catalog.records.values)
+        return ["root": root.path, "photos": recs.count,
+                "thumbnails": recs.filter { ThumbnailCache.exists(root: root, rel: $0.rel) }.count,
+                "analyzed": recs.filter { $0.analysis != nil }.count,
+                "best": recs.filter(\.isBest).count, "picks": recs.filter { $0.isPick && !$0.isHidden }.count,
+                "hidden": recs.filter(\.isHidden).count, "edited": recs.filter { !$0.edits.isEmpty }.count,
+                "folders": catalog.folders.map { ["name": $0.name, "photos": $0.count] },
+                "job": job?.json ?? NSNull(), "last_job": lastJob?.json ?? NSNull(),
+                "ai_configured": ClaudeClient.isConfigured, "message": lastMessage ?? NSNull(),
+                "settings": ["auto_thumbnails": autoThumbnails, "auto_curate": autoCurate, "auto_ai_curate": autoAICurate]]
+    }
+}
+
+// Small actors to collect results from concurrent work.
+actor DescribeBox {
+    private var list: [(String, String, [String])] = []
+    func add(_ a: String, _ b: String, _ c: [String]) { list.append((a, b, c)) }
+    var items: [(String, String, [String])] { list }
+}
+actor ResultBox {
+    private var dict: [String: PhotoAnalysis] = [:]
+    func set(_ k: String, _ v: PhotoAnalysis) { dict[k] = v }
+    var all: [String: PhotoAnalysis] { dict }
+}
+actor RescueBox {
+    private var list: [(String, String)] = []
+    func add(_ a: String, _ b: String) { list.append((a, b)) }
+    var items: [(String, String)] { list }
+}
+actor ResultBox2 {
+    private var list: [(String, String)] = []
+    func add(_ a: String, _ b: String) { list.append((a, b)) }
+    var items: [(String, String)] { list }
+}
+actor AIResults {
+    private var dict: [String: AIReview] = [:]
+    private var tokensIn = 0, tokensOut = 0
+    func add(_ rel: String, _ r: AIReview, keep: Bool) { dict[rel] = r }
+    func cost(_ u: ClaudeClient.Usage) { tokensIn += u.inputTokens; tokensOut += u.outputTokens }
+    var reviews: [String: AIReview] { dict }
+    var usd: Double { ClaudeClient.usd(.init(inputTokens: tokensIn, outputTokens: tokensOut)) }
+}
+
+final class CancelToken: @unchecked Sendable { var cancelled = false }

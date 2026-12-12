@@ -36,13 +36,34 @@ struct CLI {
                       [--range all|last24h|last48h|last7d]
                       [--nas-url smb://host/Share | /Volumes/Share/folder | ""] [--nas on|off]
       r5sync diagnose [--json]                   USB bus vs. camera-service check
+
+    LIBRARY (browse, curate, edit — originals are never modified)
+      r5sync library  [--json]                   Counts: photos, thumbnails, best, picks, hidden, edited
+      r5sync photos   [--folder DAY] [--filter all|best|picks|hidden|edited] [--limit N] [--json]
+      r5sync search   QUERY [--folder DAY] [--filter F] [--json]
+                                                 Searches names, AI captions/keywords, scene tags, notes
+      r5sync thumbs   [--force]                  Build thumbnail + preview cache
+      r5sync curate   [--folder DAY] [--ai] [--yes]
+                                                 Hide blurry/unusable, group bursts, pick best of set
+      r5sync flag     pick|hidden|clear PATH...  Set or clear a flag
+      r5sync export   [--size 2048|full] [--format jpeg|heic] [--raw] [--folder DAY] [--filter F] [PATH...]
+                                                 Smaller copies into DAY/Exports/<size>px/
+      r5sync edit     [--prompt "..."] [--preset NAME] [--like PATH] [--folder DAY] [--filter F] [--yes] [PATH...]
+                                                 AI develop from RAW into new copies in DAY/Edits/
+      r5sync describe [--folder DAY] [--filter F] [PATH...]   AI captions + keywords
+      r5sync xmp      [--folder DAY]             Write XMP sidecars (stars, rejects, captions) for Lightroom
+      r5sync ask      "PROMPT" [--new]           Tell Claude what to do with the library (tools: search, view,
+                                                 flag, edit, export, curate…); prints the conversation
+      r5sync ai       [--key -] [--model ID] [--house-style "..."] [--json]
+                                                 Show / set AI settings. --key - reads the API key from stdin.
+      r5sync presets  [--add NAME --prompt "..." [--like PATH]] [--delete NAME]
       r5sync help
 
     --json  Machine-readable output. `sync --json` prints one JSON object per line
             ({"type":"progress"|"result", ...}); the last line is always the result.
 
     The same API is available directly: curl http://127.0.0.1:\(ControlServer.port)/status
-    (GET /status /progress /log  ·  POST /sync /cancel /rescan /config)
+    (GET /status /progress /log  ·  POST /sync /cancel /rescan /config  ·  /library/*  ·  /ai  ·  /assistant)
 
     EXIT CODES  0 ok · 1 some files failed · 2 no source / error · 3 sync already running · 64 bad usage
     Log file: ~/Library/Logs/R5Sync.log
@@ -167,8 +188,224 @@ struct CLI {
             }
             exit(0)
 
+        case "library", "photos", "search", "thumbs", "curate", "flag", "export", "edit", "describe", "xmp", "ask", "ai", "presets":
+            ensureApp()
+            libraryCommand(cmd)
+
         default:
             fail("Unknown command '\(cmd)'.\n\n" + Self.usage, code: 64)
+        }
+    }
+
+    // MARK: library
+
+    /// Positional args after the command, skipping flags and their values.
+    private var positional: [String] {
+        let valued: Set<String> = ["--folder", "--filter", "--limit", "--size", "--format", "--prompt", "--preset", "--like",
+                                   "--key", "--model", "--house-style", "--add", "--delete", "--timeout", "-n"]
+        var out: [String] = []; var i = 1
+        while i < args.count {
+            if valued.contains(args[i]) { i += 2; continue }
+            if !args[i].hasPrefix("--") { out.append(args[i]) }
+            i += 1
+        }
+        return out
+    }
+
+    private func targetBody(paths: [String]) -> [String: Any] {
+        var b: [String: Any] = [:]
+        if !paths.isEmpty { b["paths"] = paths }
+        if let f = value("--folder") { b["folder"] = f }
+        if let f = value("--filter") { b["filter"] = f }
+        return b
+    }
+
+    private func post(_ path: String, _ body: [String: Any]) -> [String: Any] {
+        let (code, obj) = request("POST", path, body: body)
+        if code == 0 { fail("R5 Sync is not responding.", code: 2) }
+        if code >= 400 { fail((obj?["error"] as? String) ?? "HTTP \(code)", code: code == 409 ? 3 : 2) }
+        return obj ?? [:]
+    }
+
+    private func confirmCost(_ usd: Double, _ what: String) {
+        guard usd > 0.5, !args.contains("--yes") else { return }
+        if json || isatty(0) == 0 { fail(String(format: "%@ would cost about $%.2f. Re-run with --yes to proceed.", what, usd), code: 64) }
+        print(String(format: "%@ will cost about $%.2f. Continue? [y/N] ", what, usd), terminator: "")
+        if readLine()?.lowercased().hasPrefix("y") != true { exit(0) }
+    }
+
+    /// Polls until the library job finishes; prints progress, then the final job summary.
+    private func waitLibraryJob() -> Never {
+        var last = ""
+        Thread.sleep(forTimeInterval: 0.5)
+        while true {
+            guard let l = get("/library") else { fail("R5 Sync stopped responding.", code: 2) }
+            if let j = l["job"] as? [String: Any] {
+                let line = "\(j["title"] ?? "") \(j["index"] ?? 0)/\(j["total"] ?? 0)"
+                if line != last {
+                    if json { emit(["type": "progress"].merging(j) { a, _ in a }) } else { print("\r\(line)", terminator: ""); fflush(stdout) }
+                    last = line
+                }
+                Thread.sleep(forTimeInterval: 1)
+                continue
+            }
+            let lj = l["last_job"] as? [String: Any] ?? [:]
+            if json { emit(["type": "result", "job": lj, "library": l.filter { ["photos", "best", "picks", "hidden", "edited"].contains($0.key) }]) }
+            else {
+                print("")
+                if let m = l["message"] as? String { print(m) }
+                print("Done: \(lj["index"] ?? 0)/\(lj["total"] ?? 0)" + ((lj["failed"] as? Int ?? 0) > 0 ? ", \(lj["failed"]!) failed" : "")
+                      + ((lj["cost_usd"] as? Double ?? 0) > 0 ? String(format: " · $%.2f", lj["cost_usd"] as! Double) : ""))
+                print("Library: \(l["photos"] ?? 0) photos · best \(l["best"] ?? 0) · picks \(l["picks"] ?? 0) · hidden \(l["hidden"] ?? 0) · edited \(l["edited"] ?? 0)")
+            }
+            exit((lj["failed"] as? Int ?? 0) > 0 ? 1 : 0)
+        }
+    }
+
+    private func printPhotos(_ obj: [String: Any]) {
+        if json { emit(obj); return }
+        let photos = obj["photos"] as? [[String: Any]] ?? []
+        for p in photos {
+            var cols = [p["path"] as? String ?? ""]
+            if let v = p["auto"] as? String { cols.append(v) }
+            if let f = p["flag"] as? String, f != "none" { cols.append("flag:\(f)") }
+            if let s = p["score"] as? Double { cols.append("score \(Int(s))") }
+            if let n = (p["ai"] as? [String: Any])?["note"] as? String, !n.isEmpty { cols.append("“\(n)”") }
+            if let c = p["caption"] as? String { cols.append(c) }
+            print(cols.joined(separator: "  "))
+        }
+        print("\(obj["count"] ?? photos.count) photo(s)")
+    }
+
+    private func libraryCommand(_ cmd: String) -> Never {
+        let paths = positional
+        switch cmd {
+        case "library":
+            guard let l = get("/library") else { fail("R5 Sync is not responding.", code: 2) }
+            if json { emit(l); exit(0) }
+            print("Library: \(l["root"] ?? "")")
+            print("\(l["photos"] ?? 0) photos · \(l["thumbnails"] ?? 0) thumbnails · \(l["analyzed"] ?? 0) analyzed")
+            print("best \(l["best"] ?? 0) · picks \(l["picks"] ?? 0) · hidden \(l["hidden"] ?? 0) · edited \(l["edited"] ?? 0)")
+            for f in l["folders"] as? [[String: Any]] ?? [] { print("  \(f["name"] ?? "")  \(f["photos"] ?? 0)") }
+            print("Claude: \(l["ai_configured"] as? Bool == true ? "configured" : "not configured (r5sync ai --key -)")")
+            exit(0)
+
+        case "photos", "search":
+            var q: [String] = []
+            if cmd == "search" { q.append("q=" + (paths.joined(separator: " ").addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "")) }
+            if let f = value("--folder") { q.append("folder=\(f)") }
+            if let f = value("--filter") { q.append("filter=\(f)") }
+            if let n = value("--limit") { q.append("limit=\(n)") }
+            guard let obj = get("/library/\(cmd == "search" ? "search" : "photos")?" + q.joined(separator: "&")) else { fail("No response", code: 2) }
+            printPhotos(obj); exit(0)
+
+        case "thumbs":
+            _ = post("/library/thumbnails", ["force": args.contains("--force")]); waitLibraryJob()
+
+        case "curate":
+            let ai = args.contains("--ai")
+            if ai {
+                var b: [String: Any] = ["action": "ai-curate"]; if let f = value("--folder") { b["folder"] = f }
+                confirmCost(post("/library/estimate", b)["usd"] as? Double ?? 0, "AI curation")
+            }
+            var b: [String: Any] = ["ai": ai]; if let f = value("--folder") { b["folder"] = f }
+            _ = post("/library/curate", b); waitLibraryJob()
+
+        case "flag":
+            guard let f = paths.first, ["pick", "hidden", "clear"].contains(f), paths.count > 1 else {
+                fail("usage: r5sync flag pick|hidden|clear PATH...", code: 64)
+            }
+            let r = post("/library/flag", ["flag": f, "paths": Array(paths.dropFirst())])
+            if json { emit(r) } else { print("Updated \(r["updated"] ?? 0) photo(s)") }
+            exit(0)
+
+        case "export":
+            var b = targetBody(paths: paths)
+            if let s = value("--size") { b["max_pixel"] = s == "full" ? 0 : (Int(s) ?? 2048) }
+            if let f = value("--format") { b["format"] = f }
+            if args.contains("--raw") { b["from_raw"] = true }
+            let r = post("/library/export", b)
+            if !json { print("Exporting \(r["photos"] ?? 0) photo(s) to \(r["folder"] ?? "")") }
+            waitLibraryJob()
+
+        case "edit":
+            var b = targetBody(paths: paths)
+            if let p = value("--prompt") { b["instruction"] = p }
+            if let p = value("--preset") { b["preset"] = p }
+            if let l = value("--like") { b["reference_path"] = l }
+            if b["instruction"] == nil && b["preset"] == nil && b["reference_path"] == nil {
+                fail("Give --prompt, --preset or --like.", code: 64)
+            }
+            if b["paths"] == nil && b["folder"] == nil && b["filter"] == nil { fail("Say which photos: PATH..., --folder or --filter.", code: 64) }
+            confirmCost(post("/library/estimate", b)["usd"] as? Double ?? 0, "AI editing")
+            _ = post("/library/edit", b); waitLibraryJob()
+
+        case "describe":
+            let b = targetBody(paths: paths)
+            if b.isEmpty { fail("Say which photos: PATH..., --folder or --filter.", code: 64) }
+            _ = post("/library/describe", b); waitLibraryJob()
+
+        case "xmp":
+            var b: [String: Any] = [:]; if let f = value("--folder") { b["folder"] = f }
+            _ = post("/library/xmp", b); waitLibraryJob()
+
+        case "ask":
+            let prompt = paths.joined(separator: " ")
+            let start = (post("/assistant", ["prompt": prompt, "reset": args.contains("--new")])["transcript_from"] as? Int) ?? 0
+            var shown = start
+            while true {
+                Thread.sleep(forTimeInterval: 1)
+                guard let a = get("/assistant") else { fail("R5 Sync stopped responding.", code: 2) }
+                let t = a["transcript"] as? [[String: Any]] ?? []
+                for e in t.dropFirst(shown) {
+                    if json { emit(e) } else {
+                        let k = e["kind"] as? String ?? "", text = e["text"] as? String ?? ""
+                        switch k {
+                        case "user": print("> \(text)")
+                        case "tool": print("  · \(text)")
+                        case "error": print("  ! \(text)")
+                        default: print("\n\(text)\n")
+                        }
+                    }
+                }
+                shown = t.count
+                if a["running"] as? Bool != true {
+                    if !json { print(String(format: "(conversation cost so far ≈ $%.2f)", a["cost_usd"] as? Double ?? 0)) }
+                    exit(t.last?["kind"] as? String == "error" ? 1 : 0)
+                }
+            }
+
+        case "ai":
+            var b: [String: Any] = [:]
+            if let k = value("--key") {
+                b["api_key"] = k == "-" ? (readLine(strippingNewline: true) ?? "").trimmingCharacters(in: .whitespaces) : k
+            }
+            if let m = value("--model") { b["model"] = m }
+            if let h = value("--house-style") { b["house_style"] = h }
+            let r = b.isEmpty ? (get("/ai") ?? [:]) : post("/ai", b)
+            if json { emit(r); exit(0) }
+            print("Claude: \(r["configured"] as? Bool == true ? "configured" : "not configured — r5sync ai --key - (reads key from stdin)")")
+            print("Model: \(r["model"] ?? "")")
+            if let h = r["house_style"] as? String, !h.isEmpty { print("House style: \(h)") }
+            print("Presets: " + ((r["presets"] as? [[String: Any]])?.compactMap { $0["name"] as? String }.joined(separator: ", ") ?? ""))
+            exit(0)
+
+        case "presets":
+            if let n = value("--add") {
+                guard let p = value("--prompt") else { fail("--add needs --prompt", code: 64) }
+                var b: [String: Any] = ["name": n, "instruction": p]; if let l = value("--like") { b["reference_path"] = l }
+                _ = post("/ai/presets", b)
+            } else if let n = value("--delete") {
+                _ = post("/ai/presets/delete", ["name": n])
+            }
+            let r = get("/ai") ?? [:]
+            let ps = r["presets"] as? [[String: Any]] ?? []
+            if json { emit(["presets": ps]); exit(0) }
+            for p in ps { print("\(p["name"] ?? "")\(p["built_in"] as? Bool == true ? "" : " (custom)")\n    \(p["instruction"] ?? "")") }
+            exit(0)
+
+        default:
+            fail("Unknown command", code: 64)
         }
     }
 

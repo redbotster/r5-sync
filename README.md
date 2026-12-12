@@ -1,11 +1,16 @@
 # R5 Sync
 
-**A small, reliable photo importer for the Canon EOS R5 on macOS: camera over USB-C, card reader, or straight to your NAS.**
+**A reliable photo importer and AI-assisted culling and editing library for the Canon EOS R5 on macOS.**
 
 Image Capture and EOS Utility can fail silently: a transfer starts, stalls, and leaves a folder of
 **0-byte `.CR3` files**. R5 Sync is a native SwiftUI app that does one job: get every photo off
 the camera or card, verified and in date folders, and optionally mirrored to a NAS. You can run it
 by clicking a button, from the command line, or from an AI agent through a local JSON API.
+
+After the import, the **Library** tab helps you get through a shoot fast. It builds instant thumbnails,
+hides blurry and unusable frames, groups bursts and picks the best of each, and **Claude** can edit
+photos (always into new copies), caption them, or act on plain-English requests like *"give my picks
+a warm film look and export them at 2048 px"*.
 
 > Built for the EOS R5, but nothing in it is R5-specific. It works with any PTP camera macOS can
 > see, and any card with a `DCIM` folder.
@@ -20,6 +25,8 @@ by clicking a button, from the command line, or from an AI agent through a local
 - [Command line](#command-line)
 - [HTTP API (for scripts and AI agents)](#http-api-for-scripts-and-ai-agents)
 - [NAS backup](#nas-backup)
+- [Library: curate, edit, export](#library-curate-edit-export)
+- [AI features (Claude)](#ai-features-claude)
 - [Troubleshooting](#troubleshooting): read this if Image Capture gives you 0-byte files
 - [Project layout](#project-layout)
 - [FAQ](#faq)
@@ -42,6 +49,12 @@ by clicking a button, from the command line, or from an AI agent through a local
 | 🤖 **Scriptable** | `r5sync` CLI with `--json` and NDJSON progress, plus a localhost HTTP API. Agents and shell scripts can do everything the GUI can. |
 | ☕ **No sleep mid-sync** | Keeps the Mac awake during a transfer. |
 | 🔌 **Auto-sync** | Optionally starts syncing as soon as a camera or card with new files appears. |
+| 🖼️ **Instant thumbnails** | Built from the full-size JPEG embedded in each RAW (≈ 0.1 s per photo, no RAW decode). You browse previews while every edit and export works from the original file. |
+| 🧹 **Auto-curation (free, on-device)** | Hides blurry and unusable frames, groups bursts and similar shots into moments, and picks the best of each and the best of the shoot. Runs after every sync; nothing is deleted, and your own flags always win. |
+| ✨ **AI editing** | Claude looks at a photo and sets develop sliders; R5 Sync renders a **new copy** from the RAW. Style presets, "match this photo's look", batch consistency, and editable recipes. |
+| 💬 **Ask Claude** | Plain-English requests over your library: search, look, flag, edit, export, caption. |
+| 📤 **Exports** | Smaller copies (1080 / 2048 / 3840 px / full, JPEG or HEIC) in a nested `Exports/<size>px/` folder. |
+| 🏷️ **Lightroom-friendly** | Writes XMP sidecars with stars, rejects, color labels, captions and keywords. |
 
 ## How it works
 
@@ -138,6 +151,24 @@ result:
 **Exit codes:** `0` ok · `1` some files failed · `2` no camera/card, or another error · `3` a sync is
 already running · `64` bad usage.
 
+### Library commands
+
+```sh
+r5sync library                         # counts: photos, best, picks, hidden, edited
+r5sync curate [--ai]                   # re-run curation (on-device; --ai adds Claude's review)
+r5sync photos --filter best            # list best-of-set (also: picks, hidden, edited)
+r5sync search "spin blue dress"        # captions, keywords, scene tags, notes
+r5sync flag pick 2026-12-12/4P0A6014.CR3
+r5sync export --filter picks --size 2048          # → DAY/Exports/2048px/
+r5sync edit --preset "Warm film" --filter picks   # AI edit into DAY/Edits/ (asks before spending)
+r5sync edit --prompt "brighter, natural skin" --like 2026-12-12/4P0A6100.CR3 2026-12-12/4P0A6014.CR3
+r5sync describe --folder 2026-12-12    # AI captions + keywords
+r5sync xmp                             # sidecars for Lightroom / Capture One
+r5sync ask "hide every frame where her eyes are closed, then export my picks at 1080 px"
+r5sync ai --key -                      # store the Claude API key (reads stdin)
+r5sync presets --add "Rink" --prompt "neutral white ice, natural skin, lift shadows"
+```
+
 ## HTTP API (for scripts and AI agents)
 
 When the app is running it listens on **`http://127.0.0.1:48751`** (localhost only). All responses
@@ -162,6 +193,21 @@ curl -s -X POST localhost:48751/sync -d '{"since":"24h"}'
 `CLAUDE.md` in this repo is a short briefing for coding agents (such as Claude Code) on how to
 drive and modify the app. An MCP server would be a thin wrapper over this same API.
 
+Library and AI endpoints (all JSON):
+
+| Endpoint | |
+|---|---|
+| `GET /library`, `GET /library/photos?folder=&filter=&limit=`, `GET /library/search?q=` | Summary, photo records, search |
+| `POST /library/thumbnails`, `/library/curate {"ai":bool}`, `/library/cancel` | Jobs (one at a time; poll `GET /library` → `job`, `last_job`) |
+| `POST /library/flag {"flag":"pick|hidden|clear","paths":[…]}` | Flags |
+| `POST /library/export {"paths"|"folder"+"filter", "max_pixel", "format", "from_raw"}` | Exports |
+| `POST /library/edit {targets, "instruction", "preset", "reference_path"}`, `/library/estimate` | AI edit, cost estimate |
+| `POST /library/render {"path", "recipe":{"exposure":0.3,…}}` | Apply an explicit recipe (no AI, free) |
+| `POST /library/describe`, `POST /library/xmp` | Captions, sidecars |
+| `GET/POST /ai`, `POST /ai/presets`, `/ai/presets/delete` | Model, key, house style, prompts, presets |
+| `POST /assistant {"prompt","reset"}`, `GET /assistant`, `POST /assistant/stop` | Ask Claude |
+| `POST /ai/ui {"tab":"library","snapshot":"/path.png"}` | Switch tab; save a PNG of the window (lets an agent see the UI) |
+
 ## NAS backup
 
 R5 Sync can keep a second copy of your library on a network share.
@@ -182,6 +228,67 @@ How the mirror behaves:
 - If the share isn't mounted, it mounts it with `NetFS` using your Keychain credentials. An existing
   AFP mount of the same share is recognised, and new mounts use SMB because AFP is deprecated.
 - The mirror also runs after a *partial* sync, so whatever arrived is backed up.
+
+## Library: curate, edit, export
+
+Open the **Library** tab. Photos are grouped by shoot day; the sidebar filters to *Best of set*,
+*Picks*, *Hidden* or *AI edited*, and search covers file names, AI captions and keywords, on-device
+scene tags and curation notes.
+
+| Key | Action |
+|---|---|
+| Double-click / Space | Open the viewer (← → to browse, filmstrip below) |
+| P / X / U | Pick / hide / back to automatic |
+| ⌘-click, ⇧-click | Multi-select (toolbar actions apply to the selection, or to everything shown) |
+
+**Curation, step by step** (all on your Mac and free; the thresholds are tuned for dim, high-ISO
+indoor shoots):
+
+1. Sharpness is measured on the *subject* (faces, else salient objects): the strongest edges in that
+   region, so a shallow-depth-of-field portrait isn't called blurry.
+2. Frames from the same burst or moment (≤ 2 s apart, or visually similar within 90 s) are grouped.
+   A frame is hidden as **blurry** only if it's clearly softer than the sharpest frame of its moment.
+3. **Unusable** means essentially black or more than half blown out. Dark stage shots are kept,
+   because the RAW can recover them.
+4. Scores combine Apple's aesthetic model, subject sharpness and face quality. The best frame of each
+   moment becomes its pick, and the top frames overall become **best of set**.
+
+Hidden photos are only hidden in the library and are never moved or deleted. **Picks and hides you
+make yourself always win.**
+
+**Your files:**
+
+```
+~/Pictures/R5/2026-12-12/
+  4P0A6014.CR3                    original (never modified)
+  Edits/4P0A6014-ai1.jpg          AI edit (full resolution, EXIF kept)
+  Edits/4P0A6014-ai1.json         its recipe + instruction (re-editable)
+  Exports/2048px/4P0A6014.jpg     export
+~/Pictures/R5/.r5sync/            catalog, thumbnails, previews (safe to delete; rebuilt)
+```
+
+## AI features (Claude)
+
+Add a Claude API key in **Settings (⌘,)**, where it's stored in your Keychain, or run
+`r5sync ai --key -` and paste it. `ANTHROPIC_API_KEY` or `ant auth login` also work.
+Every paid action shows an estimate first.
+
+| Feature | What it does | Typical cost* |
+|---|---|---|
+| **AI edit** | Claude sees the photo (plus an optional reference photo) and returns a develop recipe: exposure, white balance, tone, color, clarity, noise reduction, vignette, straighten, crop. It's rendered from the RAW into a new copy. | ≈ $0.01–0.02 / photo |
+| **Style presets** | *Natural pro, Bright & airy, Moody, Warm film, B&W, Stage light, Social 4:5*, plus your own. A preset can carry a reference photo ("match this look"). | — |
+| **AI curation** | A second opinion on auto-hidden frames (it rescues intentional motion blur), ranking inside each burst by expression and timing, and choosing the best of the shoot. | ≈ $0.30 / 400 photos |
+| **Captions & keywords** | A one-line caption and search keywords, also written to XMP. | ≈ $0.003 / photo |
+| **Ask Claude** | An assistant with tools over your library (`find_photos`, `view_photos`, `set_flag`, `edit_photos`, `refine_edit`, `export_photos`, `curate`, `describe_photos`, presets, XMP). Large batches ask for confirmation. | depends |
+| **Your style** | A note added to every request, e.g. *"youth figure skating; keep skin natural under colored stage light; never crop off skates"*. Prompts and the model (Opus 5.5 / Sonnet 5.5 / Haiku 5.5) are editable. | — |
+
+<sub>*Claude Opus 5.5 list prices; Sonnet and Haiku are cheaper. Refusal fallbacks are enabled:
+if a safety classifier declines a request, the API retries it on a fallback model automatically.</sub>
+
+Every AI edit is non-destructive and **re-editable**. Open it in the viewer, move the sliders, and
+render another copy, or tell the assistant *"make 4P0A6014-ai1 a bit warmer"* (`refine_edit`). Before
+applying a recipe, the RAW render is calibrated to the camera's own colors, so edits start from what
+Claude (and you) actually saw.
 
 ## Troubleshooting
 
@@ -237,7 +344,17 @@ Package.swift                SwiftPM package (no Xcode project needed)
 build.sh                     Build, wrap in .app, sign, install
 Sources/R5Sync/
   CLI.swift                  Entry point: GUI, or the r5sync CLI (talks to the app over HTTP)
-  App.swift                  SwiftUI window
+  App.swift                  SwiftUI app (Import + Library tabs, Settings)
+  UI/LibraryView.swift       Grid, sidebar, toolbar, thumbnail cells
+  UI/LibrarySheets.swift     Viewer, AI edit, export, assistant panel, AI settings
+  Library/Catalog.swift      Per-photo records (.r5sync/catalog.json), EXIF summary
+  Library/Thumbnails.swift   Thumbnail/preview cache from embedded JPEGs
+  Library/Curator.swift      Vision analysis, sharpness, grouping, verdicts
+  Library/Develop.swift      Core Image RAW pipeline, recipes, camera-color calibration
+  Library/LibraryEngine.swift Jobs: thumbnails, curate, AI curate, export, AI edit, captions, XMP
+  Library/LibraryAssistant.swift "Ask Claude" tool-use loop
+  Library/ClaudeClient.swift Messages API (structured outputs, retries, Keychain auth)
+  Library/AISettings.swift   Model, presets, editable prompts, house style
   SyncEngine.swift           Discovery, planning, verified copy, retries, date filter, NAS mirror
   Sources.swift              CameraSource (ImageCaptureCore) and CardSource (file system)
   NAS.swift                  Share detection, NetFS mounting, picked-folder → share URL

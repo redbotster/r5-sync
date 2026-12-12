@@ -4,19 +4,60 @@ import AppKit
 struct R5SyncApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject private var engine = SyncEngine()
+    @StateObject private var library: LibraryEngine
+    @StateObject private var assistant: LibraryAssistant
+
+    init() {
+        let lib = LibraryEngine(root: SyncEngine.savedDestination)
+        _library = StateObject(wrappedValue: lib)
+        _assistant = StateObject(wrappedValue: LibraryAssistant(library: lib))
+    }
 
     var body: some Scene {
         Window("R5 Sync", id: "main") {
-            ContentView()
+            MainView()
                 .environmentObject(engine)
-                .frame(minWidth: 620, minHeight: 560)
+                .environmentObject(library)
+                .environmentObject(assistant)
+                .frame(minWidth: 900, minHeight: 620)
                 .onAppear {
                     engine.start()
-                    appDelegate.control = ControlServer(engine: engine)
+                    library.log = engine
+                    library.refresh()
+                    engine.onSyncFinished = { [weak library] r in library?.afterSync(copied: r.copied) }
+                    engine.onDestinationChanged = { [weak library] url in library?.setRoot(url) }
+                    appDelegate.control = ControlServer(engine: engine, library: library, assistant: assistant)
                     appDelegate.control?.start()
                 }
         }
         .windowResizability(.contentMinSize)
+        .defaultSize(width: 1280, height: 820)
+
+        Settings {
+            AISettingsView().environmentObject(library)
+        }
+    }
+}
+
+struct MainView: View {
+    @EnvironmentObject var engine: SyncEngine
+    @EnvironmentObject var library: LibraryEngine
+    @AppStorage("uiTab", store: SyncEngine.defaults) private var tab = "import"
+
+    var body: some View {
+        TabView(selection: $tab) {
+            ContentView().padding(.top, 4)
+                .tabItem { Label("Import", systemImage: "camera") }.tag("import")
+            LibraryView()
+                .tabItem { Label("Library", systemImage: "photo.on.rectangle.angled") }.tag("library")
+        }
+        .overlay(alignment: .bottom) {
+            if let m = library.lastMessage, library.job == nil {
+                Text(m).font(.callout).padding(.horizontal, 12).padding(.vertical, 6)
+                    .background(.regularMaterial, in: Capsule()).padding(.bottom, 10)
+                    .transition(.opacity)
+            }
+        }
     }
 }
 

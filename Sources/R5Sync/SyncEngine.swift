@@ -49,12 +49,19 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
     @Published private(set) var progress = SyncProgress()
     @Published private(set) var log: [LogLine] = []
     @Published var destination: URL {
-        didSet { if persistSettings { Self.defaults.set(destination.path, forKey: "destination") }; rescan() }
+        didSet { if persistSettings { Self.defaults.set(destination.path, forKey: "destination") }; rescan(); onDestinationChanged?(destination) }
     }
     @Published var organizeByDate: Bool {
         didSet { if persistSettings { Self.defaults.set(organizeByDate, forKey: "organizeByDate") }; rescan() }
     }
+    var onSyncFinished: ((SyncResult) -> Void)?
+    var onDestinationChanged: ((URL) -> Void)?
+
     /// Shared between the GUI app and the `r5sync` CLI.
+    nonisolated static var savedDestination: URL {
+        URL(fileURLWithPath: defaults.string(forKey: "destination")
+            ?? (NSHomeDirectory() as NSString).appendingPathComponent("Pictures/R5"))
+    }
     nonisolated(unsafe) static let defaults = UserDefaults(suiteName: "local.r5sync.shared")!
     /// Set when a Canon camera is on the USB bus but macOS's camera service isn't exposing it.
     @Published private(set) var diagnosis: String?
@@ -92,8 +99,10 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
     var nasStatusText: String {
         guard let t = nasTarget else { return "Not set up" }
         guard let root = t.mountedRoot() else { return "\(t.label) — not mounted (will connect when needed)" }
-        let free = (try? root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
-            .volumeAvailableCapacityForImportantUsage
+        let v = try? root.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+        // Network volumes often report 0 for "important usage"; fall back to plain available capacity.
+        let free = [v?.volumeAvailableCapacityForImportantUsage, v?.volumeAvailableCapacity.map(Int64.init)]
+            .compactMap { $0 }.first { $0 > 0 }
         return "\(t.label) — connected" + (free.map { ", \(fmtBytes($0)) free" } ?? "")
     }
 
@@ -323,6 +332,7 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
         lastResult = r
         syncing = false
         rescan()
+        onSyncFinished?(r)
         return r
     }
 

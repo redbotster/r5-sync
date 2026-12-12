@@ -1,0 +1,492 @@
+import SwiftUI
+import AppKit
+
+// MARK: - Viewer
+
+struct PhotoViewer: View {
+    @EnvironmentObject var library: LibraryEngine
+    @Environment(\.dismiss) private var dismiss
+    let rels: [String]
+    @State var current: String
+    @State private var showing: String?        // nil = original preview, else an edit's rel path
+    @State private var recipe: EditRecipe?
+    @State private var rendering = false
+    @State private var showEdit = false
+
+    init(rels: [String], current: String) {
+        self.rels = rels
+        _current = State(initialValue: current)
+    }
+
+    private var record: PhotoRecord? { _ = library.revision; return library.catalog[current] }
+    private var index: Int { rels.firstIndex(of: current) ?? 0 }
+
+    var body: some View {
+        HSplitView {
+            VStack(spacing: 0) {
+                ZStack {
+                    Color.black
+                    if let showing {
+                        AsyncImageView(url: library.root.appendingPathComponent(showing), maxPixel: 2400)
+                    } else {
+                        AsyncImageView(url: library.previewURL(current))
+                    }
+                }
+                filmstrip
+            }
+            .frame(minWidth: 600)
+            sidePanel.frame(minWidth: 280, idealWidth: 320, maxWidth: 380)
+        }
+        .onKeyPress(.leftArrow) { step(-1); return .handled }
+        .onKeyPress(.rightArrow) { step(1); return .handled }
+        .onKeyPress(characters: .init(charactersIn: "pxu")) { k in
+            switch k.characters {
+            case "p": library.setFlag(.pick, for: [current]); step(1)
+            case "x": library.setFlag(.hidden, for: [current]); step(1)
+            default: library.setFlag(.none, for: [current])
+            }
+            return .handled
+        }
+        .onKeyPress(.escape) { dismiss(); return .handled }
+        .task(id: current) { try? ThumbnailCache.build(root: library.root, rel: current); showing = nil; recipe = nil }
+        .sheet(isPresented: $showEdit) { AIEditSheet(targets: [current]) }
+    }
+
+    private func step(_ d: Int) {
+        let i = index + d
+        if rels.indices.contains(i) { current = rels[i] }
+    }
+
+    private var filmstrip: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal) {
+                LazyHStack(spacing: 4) {
+                    ForEach(rels, id: \.self) { r in
+                        AsyncImageView(url: library.thumbURL(r), contentMode: .fill)
+                            .frame(width: 72, height: 54).clipped()
+                            .overlay(Rectangle().stroke(r == current ? Color.accentColor : .clear, lineWidth: 2))
+                            .onTapGesture { current = r }
+                            .id(r)
+                    }
+                }.padding(6)
+            }
+            .frame(height: 68).background(.black.opacity(0.85))
+            .onChange(of: current) { proxy.scrollTo(current, anchor: .center) }
+            .onAppear { proxy.scrollTo(current, anchor: .center) }
+        }
+    }
+
+    @ViewBuilder
+    private var sidePanel: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Text(record?.name ?? current).font(.headline)
+                    Spacer()
+                    Text("\(index + 1) / \(rels.count)").foregroundStyle(.secondary).monospacedDigit()
+                }
+                if let r = record {
+                    if let d = r.captureDate { Text(d.formatted(date: .abbreviated, time: .standard)).foregroundStyle(.secondary) }
+                    if let e = r.exposureSummary { Text(e).font(.callout) }
+                    if let l = r.lens { Text(l).font(.caption).foregroundStyle(.secondary) }
+
+                    HStack {
+                        flagButton("Pick", "star.fill", .pick, r)
+                        flagButton("Hide", "eye.slash", .hidden, r)
+                        flagButton("Auto", "arrow.uturn.backward", .none, r)
+                    }
+                    GroupBox("Curation") {
+                        VStack(alignment: .leading, spacing: 4) {
+                            if let a = r.auto { Label(a.label, systemImage: a.hides ? "eye.slash" : (r.isBest ? "crown" : "checkmark.circle")) }
+                            if let s = r.score { Text("Score \(Int(s)) / 100").font(.callout) }
+                            if let n = r.ai?.note, !n.isEmpty { Text("Claude: \(n)").font(.callout).italic() }
+                            if let c = r.caption { Text(c).font(.callout) }
+                            if let t = r.analysis?.tags, !t.isEmpty { Text(t.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary) }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    GroupBox("Versions") {
+                        VStack(alignment: .leading, spacing: 6) {
+                            versionRow("Original", nil)
+                            ForEach(r.edits, id: \.self) { e in versionRow(URL(fileURLWithPath: e).lastPathComponent, e) }
+                            Button { showEdit = true } label: { Label("New AI edit…", systemImage: "wand.and.stars") }
+                                .disabled(library.busy)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    if showing != nil, recipe != nil { recipeEditor }
+                    HStack {
+                        Button("Show in Finder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([showing.map { library.root.appendingPathComponent($0) } ?? library.originalURL(current)])
+                        }
+                        Button("Open in Preview") {
+                            NSWorkspace.shared.open(showing.map { library.root.appendingPathComponent($0) } ?? library.originalURL(current))
+                        }
+                    }
+                }
+                Text("← → browse · P pick · X hide · U auto · Esc close").font(.caption).foregroundStyle(.secondary)
+            }
+            .padding(14)
+        }
+    }
+
+    private func flagButton(_ title: String, _ icon: String, _ flag: UserFlag, _ r: PhotoRecord) -> some View {
+        Button { library.setFlag(flag, for: [current]) } label: { Label(title, systemImage: icon) }
+            .buttonStyle(.bordered).tint(r.flag == flag && flag != .none ? .accentColor : nil)
+    }
+
+    private func versionRow(_ title: String, _ rel: String?) -> some View {
+        Button {
+            showing = rel
+            recipe = rel.flatMap(loadRecipe)
+        } label: {
+            HStack {
+                Image(systemName: rel == nil ? "photo" : "wand.and.stars")
+                Text(title).lineLimit(1)
+                Spacer()
+                if showing == rel { Image(systemName: "checkmark") }
+            }
+        }.buttonStyle(.plain)
+    }
+
+    private func loadRecipe(_ rel: String) -> EditRecipe? {
+        let url = library.root.appendingPathComponent(rel).deletingPathExtension().appendingPathExtension("json")
+        guard let d = try? Data(contentsOf: url),
+              let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+              let r = o["recipe"], let rd = try? JSONSerialization.data(withJSONObject: r) else { return nil }
+        return try? JSONDecoder().decode(EditRecipe.self, from: rd)
+    }
+
+    private var recipeEditor: some View {
+        GroupBox("Adjust this edit") {
+            VStack(alignment: .leading, spacing: 4) {
+                slider("Exposure", \.exposure, -3...3, 0.05)
+                slider("Temperature", \.temperature, -3000...3000, 50)
+                slider("Tint", \.tint, -100...100, 1)
+                slider("Contrast", \.contrast, -100...100, 1)
+                slider("Highlights", \.highlights, -100...100, 1)
+                slider("Shadows", \.shadows, -100...100, 1)
+                slider("Whites", \.whites, -100...100, 1)
+                slider("Blacks", \.blacks, -100...100, 1)
+                slider("Vibrance", \.vibrance, -100...100, 1)
+                slider("Saturation", \.saturation, -100...100, 1)
+                slider("Clarity", \.clarity, 0...100, 1)
+                slider("Noise reduction", \.noiseReduction, 0...100, 1)
+                slider("Vignette", \.vignette, 0...100, 1)
+                HStack {
+                    Spacer()
+                    if rendering { ProgressView().controlSize(.small) }
+                    Button("Render as new copy") { renderRecipe() }.disabled(rendering)
+                }
+                Text("Edits are never overwritten; each render is a new file.").font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func slider(_ name: String, _ kp: WritableKeyPath<EditRecipe, Double>, _ range: ClosedRange<Double>, _ step: Double) -> some View {
+        let binding = Binding<Double>(get: { recipe?[keyPath: kp] ?? 0 }, set: { recipe?[keyPath: kp] = $0 })
+        return HStack {
+            Text(name).font(.caption).frame(width: 96, alignment: .leading)
+            Slider(value: binding, in: range, step: step)
+            Text(String(format: step < 1 ? "%.2f" : "%.0f", binding.wrappedValue)).font(.caption.monospacedDigit()).frame(width: 44, alignment: .trailing)
+        }
+    }
+
+    private func renderRecipe() {
+        guard let recipe, let source = showing else { return }
+        rendering = true
+        Task {
+            defer { rendering = false }
+            if let out = try? await library.rerender(original: current, recipe: recipe) {
+                // copy the sidecar so the new version can be adjusted again
+                let src = library.root.appendingPathComponent(source).deletingPathExtension().appendingPathExtension("json")
+                if let d = try? Data(contentsOf: src), var o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
+                    o["recipe"] = (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(recipe))) ?? [:]
+                    o["refined_from"] = source
+                    let dst = library.root.appendingPathComponent(out).deletingPathExtension().appendingPathExtension("json")
+                    try? JSONSerialization.data(withJSONObject: o, options: [.prettyPrinted, .sortedKeys]).write(to: dst)
+                }
+                showing = out
+            }
+        }
+    }
+}
+
+// MARK: - AI edit
+
+struct AIEditSheet: View {
+    @EnvironmentObject var library: LibraryEngine
+    @Environment(\.dismiss) private var dismiss
+    let targets: [String]
+    @State private var instruction = ""
+    @State private var preset = ""
+    @State private var reference = ""
+    @State private var consistent = true
+    @State private var fullRes = true
+    @State private var format: OutputFormat = .jpeg
+    @State private var savePresetName = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("AI edit \(targets.count) photo\(targets.count == 1 ? "" : "s")").font(.title2.bold())
+            Text("Claude looks at each photo and sets the develop sliders; R5 Sync renders a new copy from the RAW into an Edits folder. Originals are never touched.")
+                .font(.callout).foregroundStyle(.secondary)
+            Picker("Style preset", selection: $preset) {
+                Text("None").tag("")
+                ForEach(AISettings.allPresets) { p in Text(p.name).tag(p.name) }
+            }
+            if let p = AISettings.preset(named: preset) { Text(p.instruction).font(.caption).foregroundStyle(.secondary) }
+            Text("Instructions (optional with a preset)").font(.headline)
+            TextEditor(text: $instruction).font(.body).frame(height: 80)
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(.quaternary))
+            HStack {
+                TextField("Match the look of… (photo path, optional)", text: $reference)
+                if targets.count == 1 { Button("Use this photo") { reference = targets[0] } }
+            }
+            if targets.count > 1 { Toggle("Keep a consistent look across the batch", isOn: $consistent) }
+            HStack {
+                Toggle("Full resolution", isOn: $fullRes)
+                Picker("Format", selection: $format) { Text("JPEG").tag(OutputFormat.jpeg); Text("HEIC").tag(OutputFormat.heic) }.frame(width: 180)
+            }
+            HStack {
+                TextField("Save as preset named…", text: $savePresetName).frame(width: 220)
+                Button("Save preset") {
+                    AISettings.savePreset(.init(name: savePresetName, instruction: instruction, referencePath: reference.isEmpty ? nil : reference))
+                    preset = savePresetName; savePresetName = ""
+                }.disabled(savePresetName.isEmpty || instruction.isEmpty)
+            }
+            Divider()
+            HStack {
+                if !ClaudeClient.isConfigured {
+                    Label("Add a Claude API key in Settings (⌘,)", systemImage: "key").foregroundStyle(.orange)
+                } else {
+                    Text(String(format: "≈ $%.2f with %@", library.aiEditEstimate(count: targets.count), ClaudeClient.model)).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Edit \(targets.count) photo\(targets.count == 1 ? "" : "s")") {
+                    var o = AIEditOptions()
+                    o.instruction = instruction
+                    o.preset = preset.isEmpty ? nil : preset
+                    o.referencePath = reference.isEmpty ? nil : reference
+                    o.consistentLook = consistent
+                    o.maxPixel = fullRes ? nil : 2048
+                    o.format = format
+                    let t = targets
+                    Task { await library.aiEdit(rels: t, options: o) }
+                    dismiss()
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(!ClaudeClient.isConfigured || (instruction.isEmpty && preset.isEmpty && reference.isEmpty))
+            }
+        }
+        .padding(20).frame(width: 560)
+    }
+}
+
+// MARK: - Export
+
+struct ExportSheet: View {
+    @EnvironmentObject var library: LibraryEngine
+    @Environment(\.dismiss) private var dismiss
+    let targets: [String]
+    @State private var size = 2048
+    @State private var format: OutputFormat = .jpeg
+    @State private var quality = 0.85
+    @State private var fromRAW = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Export \(targets.count) photo\(targets.count == 1 ? "" : "s")").font(.title2.bold())
+            Text("Smaller copies go into an Exports/\(size == 0 ? "full" : "\(size)px") folder inside each shoot folder.")
+                .font(.callout).foregroundStyle(.secondary)
+            Picker("Size (long edge)", selection: $size) {
+                Text("1080 px (Instagram)").tag(1080)
+                Text("2048 px (web / sharing)").tag(2048)
+                Text("3840 px (4K screens)").tag(3840)
+                Text("Full size").tag(0)
+            }
+            Picker("Format", selection: $format) { Text("JPEG").tag(OutputFormat.jpeg); Text("HEIC (smaller)").tag(OutputFormat.heic) }
+            HStack { Text("Quality"); Slider(value: $quality, in: 0.5...1); Text("\(Int(quality * 100))").monospacedDigit() }
+            Toggle("Render from RAW (slower, best quality; otherwise uses the camera's JPEG)", isOn: $fromRAW)
+            HStack {
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Export") {
+                    let o = ExportOptions(maxPixel: size == 0 ? nil : size, format: format, quality: quality, fromRAW: fromRAW)
+                    let t = targets
+                    Task { await library.export(rels: t, options: o) }
+                    dismiss()
+                }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20).frame(width: 480)
+    }
+}
+
+// MARK: - Assistant
+
+struct AssistantPanel: View {
+    @EnvironmentObject var assistant: LibraryAssistant
+    @State private var prompt = ""
+
+    private let examples = [
+        "Hide every shot where the main skater's eyes are closed",
+        "Pick the 10 best photos of the whole show and export them at 2048 px",
+        "Give my picks a warm film look and save it as a preset",
+        "Which solo performances have no sharp photo yet?",
+    ]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Label("Ask Claude", systemImage: "sparkles").font(.headline)
+                Spacer()
+                if assistant.costUSD > 0 { Text(String(format: "$%.2f", assistant.costUSD)).font(.caption).foregroundStyle(.secondary) }
+                Button { assistant.reset() } label: { Image(systemName: "trash") }.buttonStyle(.borderless).help("New conversation")
+                    .disabled(assistant.running)
+            }.padding(10)
+            Divider()
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if assistant.transcript.isEmpty {
+                            Text("Tell Claude what to do with your photos. It can search, look at them, flag, AI-edit into new copies, export and caption.")
+                                .font(.callout).foregroundStyle(.secondary)
+                            ForEach(examples, id: \.self) { e in
+                                Button { prompt = e } label: { Text(e).multilineTextAlignment(.leading) }
+                                    .buttonStyle(.bordered).controlSize(.small)
+                            }
+                        }
+                        ForEach(assistant.transcript) { e in entry(e).id(e.id) }
+                        if assistant.running { ProgressView().controlSize(.small).id("spinner") }
+                    }
+                    .padding(10).frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .onChange(of: assistant.transcript.count) { withAnimation { proxy.scrollTo(assistant.transcript.last?.id, anchor: .bottom) } }
+            }
+            Divider()
+            HStack(alignment: .bottom) {
+                TextField("e.g. pick the best 5 of each routine", text: $prompt, axis: .vertical)
+                    .lineLimit(1...5).textFieldStyle(.roundedBorder)
+                    .onSubmit(send)
+                if assistant.running {
+                    Button("Stop") { assistant.stop() }
+                } else {
+                    Button("Send", action: send).disabled(prompt.trimmingCharacters(in: .whitespaces).isEmpty)
+                }
+            }.padding(10)
+        }
+    }
+
+    private func send() {
+        let p = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !p.isEmpty, !assistant.running else { return }
+        prompt = ""
+        Task { await assistant.ask(p) }
+    }
+
+    @ViewBuilder
+    private func entry(_ e: LibraryAssistant.Entry) -> some View {
+        switch e.kind {
+        case .user:
+            Text(e.text).padding(8).background(Color.accentColor.opacity(0.18), in: RoundedRectangle(cornerRadius: 8))
+                .frame(maxWidth: .infinity, alignment: .trailing)
+        case .assistant:
+            Text((try? AttributedString(markdown: e.text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(e.text))
+                .textSelection(.enabled)
+        case .tool:
+            Label(e.text, systemImage: "gearshape").font(.caption).foregroundStyle(.secondary).lineLimit(2)
+        case .error:
+            Label(e.text, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
+        }
+    }
+}
+
+// MARK: - Settings
+
+struct AISettingsView: View {
+    @EnvironmentObject var library: LibraryEngine
+    @State private var key = ""
+    @State private var keyStatus = ""
+    @State private var model = ClaudeClient.model
+    @State private var houseStyle = AISettings.houseStyle
+    @State private var editPrompt = AISettings.prompt("edit", default: LibraryEngine.editSystem)
+    @State private var curatePrompt = AISettings.prompt("curate", default: LibraryEngine.curateSystem)
+    @State private var assistantPrompt = AISettings.prompt("assistant", default: LibraryAssistant.defaultSystem)
+    @State private var presets = AISettings.customPresets
+
+    var body: some View {
+        TabView {
+            Form {
+                Section("Claude API") {
+                    SecureField("API key (stored in your Keychain)", text: $key)
+                    HStack {
+                        Button("Save key") {
+                            keyStatus = ClaudeClient.Keychain.write(key.isEmpty ? nil : key) ? "Saved." : "Couldn't save to Keychain."
+                            key = ""
+                        }
+                        Text(ClaudeClient.isConfigured ? "✓ Claude is configured" : "Not configured").foregroundStyle(ClaudeClient.isConfigured ? .green : .orange)
+                        Text(keyStatus).foregroundStyle(.secondary)
+                    }
+                    Text("Get a key at console.anthropic.com → API keys. ANTHROPIC_API_KEY or `ant auth login` also work.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Picker("Model", selection: $model) {
+                        ForEach(ClaudeClient.models, id: \.0) { Text($0.1).tag($0.0) }
+                    }
+                    .onChange(of: model) { SyncEngine.defaults.set(model, forKey: "aiModel") }
+                }
+                Section("After every sync") {
+                    Toggle("Build thumbnails", isOn: $library.autoThumbnails)
+                    Toggle("Curate on this Mac (hide blurry, pick best; free)", isOn: $library.autoCurate)
+                    Toggle("Also curate with Claude (costs money)", isOn: $library.autoAICurate).disabled(!ClaudeClient.isConfigured)
+                }
+            }
+            .formStyle(.grouped)
+            .tabItem { Label("General", systemImage: "gearshape") }
+
+            Form {
+                Section("Your style (added to every AI request)") {
+                    TextEditor(text: $houseStyle).frame(height: 70)
+                    Text("e.g. “I shoot youth figure skating. Keep skin natural under colored stage light; never crop off skates.”")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Section("Custom presets") {
+                    if presets.isEmpty { Text("Save presets from the AI Edit sheet or ask Claude to save one.").foregroundStyle(.secondary) }
+                    ForEach(presets) { p in
+                        HStack {
+                            VStack(alignment: .leading) { Text(p.name).bold(); Text(p.instruction).font(.caption).lineLimit(2) }
+                            Spacer()
+                            Button(role: .destructive) { AISettings.deletePreset(p.name); presets = AISettings.customPresets } label: { Image(systemName: "trash") }
+                                .buttonStyle(.borderless)
+                        }
+                    }
+                }
+                Section("Prompts (advanced)") {
+                    promptEditor("Editing", $editPrompt)
+                    promptEditor("Curation", $curatePrompt)
+                    promptEditor("Assistant", $assistantPrompt)
+                    Button("Reset prompts to defaults") {
+                        for k in ["edit", "curate", "assistant"] { AISettings.setPrompt(k, nil) }
+                        editPrompt = LibraryEngine.editSystem; curatePrompt = LibraryEngine.curateSystem
+                        assistantPrompt = LibraryAssistant.defaultSystem
+                    }
+                }
+                HStack { Spacer(); Button("Save") { save() }.keyboardShortcut("s") }
+            }
+            .formStyle(.grouped)
+            .tabItem { Label("AI behavior", systemImage: "sparkles") }
+        }
+        .frame(width: 620, height: 560)
+        .onAppear { presets = AISettings.customPresets }
+    }
+
+    private func promptEditor(_ title: String, _ text: Binding<String>) -> some View {
+        DisclosureGroup(title) { TextEditor(text: text).font(.system(.caption, design: .monospaced)).frame(height: 150) }
+    }
+
+    private func save() {
+        AISettings.houseStyle = houseStyle
+        AISettings.setPrompt("edit", editPrompt == LibraryEngine.editSystem ? nil : editPrompt)
+        AISettings.setPrompt("curate", curatePrompt == LibraryEngine.curateSystem ? nil : curatePrompt)
+        AISettings.setPrompt("assistant", assistantPrompt == LibraryAssistant.defaultSystem ? nil : assistantPrompt)
+    }
+}

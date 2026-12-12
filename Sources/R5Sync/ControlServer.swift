@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Network
 
@@ -16,9 +17,13 @@ import Network
 final class ControlServer {
     nonisolated static let port: UInt16 = 48751
     private let engine: SyncEngine
+    private let library: LibraryEngine
+    private let assistant: LibraryAssistant
     private var listener: NWListener?
 
-    init(engine: SyncEngine) { self.engine = engine }
+    init(engine: SyncEngine, library: LibraryEngine, assistant: LibraryAssistant) {
+        self.engine = engine; self.library = library; self.assistant = assistant
+    }
 
     func start() {
         do {
@@ -78,7 +83,14 @@ final class ControlServer {
         switch (r.method, r.path) {
         case ("GET", "/"), ("GET", "/help"):
             return (200, ["endpoints": ["GET /status", "GET /progress", "GET /log?n=100",
-                                        "POST /sync", "POST /nas", "POST /cancel", "POST /rescan", "POST /config"]])
+                                        "POST /sync", "POST /nas", "POST /cancel", "POST /rescan", "POST /config",
+                                        "GET /library", "GET /library/photos?folder=&filter=&limit=",
+                                        "POST /library/refresh", "POST /library/thumbnails", "POST /library/curate",
+                                        "POST /library/export", "POST /library/edit", "POST /library/estimate",
+                                        "POST /library/flag", "POST /library/xmp", "POST /library/cancel",
+                                        "POST /library/settings", "POST /library/describe", "GET /library/search?q=",
+                                        "GET /ai", "POST /ai", "POST /ai/presets", "POST /ai/presets/delete",
+                                        "POST /assistant {prompt, reset}", "GET /assistant", "POST /assistant/stop"]])
         case ("GET", "/status"):
             var st = engine.statusJSON()
             // Optional preview of a range without changing settings: /status?since=48h
@@ -151,12 +163,205 @@ final class ControlServer {
             }
             return (200, engine.statusJSON())
         default:
+            if r.path.hasPrefix("/library") { return libraryRoute(r) }
+            if r.path.hasPrefix("/ai") || r.path.hasPrefix("/assistant") { return aiRoute(r) }
             return (404, ["error": "Unknown endpoint \(r.method) \(r.path)"])
         }
     }
 }
 
-private struct HTTPRequest {
+extension ControlServer {
+    /// Resolves the photos a request targets: {"paths": [...]} or {"folder": "2026-12-12", "filter": "picks"}.
+    private func targets(_ obj: [String: Any]) -> [String] {
+        if let paths = obj["paths"] as? [String], !paths.isEmpty { return paths.filter { library.catalog[$0] != nil } }
+        let filter = LibraryFilter(rawValue: obj["filter"] as? String ?? "all") ?? .all
+        return library.records(folder: obj["folder"] as? String, filter: filter).map(\.rel)
+    }
+
+    fileprivate func libraryRoute(_ r: HTTPRequest) -> (Int, Any) {
+        let obj = ((try? JSONSerialization.jsonObject(with: r.body)) as? [String: Any]) ?? [:]
+        let busy: (Int, Any) = (409, ["error": "A library job is running", "job": (library.job?.json as Any?) ?? NSNull()])
+        switch (r.method, r.path) {
+        case ("GET", "/library"):
+            return (200, library.summaryJSON())
+        case ("GET", "/library/photos"):
+            let filter = LibraryFilter(rawValue: r.query["filter"] ?? "all") ?? .all
+            var recs = library.records(folder: r.query["folder"].flatMap { $0.isEmpty ? nil : $0 }, filter: filter)
+            if let n = Int(r.query["limit"] ?? "") { recs = Array(recs.prefix(n)) }
+            return (200, ["count": recs.count, "photos": recs.map(library.recordJSON)])
+        case ("POST", "/library/refresh"):
+            library.refresh(); return (202, ["refreshing": true])
+        case ("POST", "/library/cancel"):
+            library.cancel(); return (200, ["cancelling": library.busy])
+        case ("POST", "/library/thumbnails"):
+            if library.busy { return busy }
+            let force = obj["force"] as? Bool ?? false
+            Task { await library.buildThumbnails(rels: obj["paths"] as? [String], force: force) }
+            return (202, ["started": true])
+        case ("POST", "/library/curate"):
+            if library.busy { return busy }
+            let ai = obj["ai"] as? Bool ?? false
+            if ai && !ClaudeClient.isConfigured { return (400, ["error": "No Claude API key configured"]) }
+            Task { await library.curate(folder: obj["folder"] as? String, ai: ai) }
+            return (202, ["started": true, "ai": ai])
+        case ("POST", "/library/export"):
+            if library.busy { return busy }
+            let rels = targets(obj)
+            if rels.isEmpty { return (400, ["error": "No photos matched"]) }
+            var o = ExportOptions()
+            if let m = obj["max_pixel"] as? Int { o.maxPixel = m > 0 ? m : nil }
+            if obj["max_pixel"] is NSNull || obj["size"] as? String == "full" { o.maxPixel = nil }
+            if let f = (obj["format"] as? String).flatMap(OutputFormat.init(rawValue:)) { o.format = f }
+            if let q = obj["quality"] as? Double { o.quality = q }
+            if let raw = obj["from_raw"] as? Bool { o.fromRAW = raw }
+            Task { await library.export(rels: rels, options: o) }
+            return (202, ["started": true, "photos": rels.count, "folder": "Exports/\(o.folderName)"])
+        case ("POST", "/library/estimate"):
+            let rels = targets(obj)
+            if obj["action"] as? String == "ai-curate" {
+                let e = library.aiCurateEstimate(folder: obj["folder"] as? String)
+                return (200, ["photos": e.images, "usd": (e.usd * 100).rounded() / 100])
+            }
+            return (200, ["photos": rels.count, "usd": (library.aiEditEstimate(count: rels.count) * 100).rounded() / 100])
+        case ("POST", "/library/edit"):
+            if library.busy { return busy }
+            if !ClaudeClient.isConfigured { return (400, ["error": "No Claude API key configured"]) }
+            let rels = targets(obj)
+            if rels.isEmpty { return (400, ["error": "No photos matched"]) }
+            var o = AIEditOptions()
+            o.instruction = obj["instruction"] as? String ?? ""
+            if let c = obj["consistent"] as? Bool { o.consistentLook = c }
+            if let m = obj["max_pixel"] as? Int { o.maxPixel = m > 0 ? m : nil }
+            if let f = (obj["format"] as? String).flatMap(OutputFormat.init(rawValue:)) { o.format = f }
+            o.preset = obj["preset"] as? String
+            if let p = o.preset, AISettings.preset(named: p) == nil { return (400, ["error": "No preset named \(p)"]) }
+            o.referencePath = obj["reference_path"] as? String
+            Task { await library.aiEdit(rels: rels, options: o) }
+            return (202, ["started": true, "photos": rels.count,
+                          "estimated_usd": (library.aiEditEstimate(count: rels.count) * 100).rounded() / 100])
+        case ("POST", "/library/render"):
+            // Apply an explicit develop recipe (no AI, free) into a new copy in Edits/.
+            guard let rel = obj["path"] as? String, library.catalog[rel] != nil else { return (400, ["error": "path must be a library photo"]) }
+            let recipeObj = obj["recipe"] as? [String: Any] ?? [:]
+            guard let rd = try? JSONSerialization.data(withJSONObject: recipeObj),
+                  let recipe = try? JSONDecoder().decode(EditRecipe.self, from: rd) else { return (400, ["error": "bad recipe"]) }
+            let lib = library
+            Task {
+                do {
+                    let out = try await lib.rerender(original: rel, recipe: recipe.clamped())
+                    let side: [String: Any] = ["original": rel, "instruction": "manual recipe", "model": "none",
+                                               "recipe": (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(recipe.clamped()))) ?? [:],
+                                               "created": ISO8601DateFormatter().string(from: Date())]
+                    let su = lib.root.appendingPathComponent(out).deletingPathExtension().appendingPathExtension("json")
+                    try? JSONSerialization.data(withJSONObject: side, options: [.prettyPrinted, .sortedKeys]).write(to: su)
+                    lib.log?.info("Rendered \(out)")
+                } catch { lib.log?.warn("Render failed: \(error.localizedDescription)") }
+            }
+            return (202, ["started": true, "note": "The new copy appears in the photo's edits list and in DAY/Edits/"])
+        case ("POST", "/library/flag"):
+            guard let f = (obj["flag"] as? String).flatMap({ $0 == "clear" ? UserFlag.none : UserFlag(rawValue: $0) }) else {
+                return (400, ["error": "flag must be pick, hidden or clear"])
+            }
+            let rels = targets(obj)
+            library.setFlag(f, for: rels)
+            return (200, ["updated": rels.count])
+        case ("GET", "/library/search"):
+            let filter = LibraryFilter(rawValue: r.query["filter"] ?? "all") ?? .all
+            let res = library.search(r.query["q"] ?? "", folder: r.query["folder"], filter: filter)
+            return (200, ["count": res.count, "photos": res.prefix(Int(r.query["limit"] ?? "") ?? 200).map(library.recordJSON)])
+        case ("POST", "/library/describe"):
+            if library.busy { return busy }
+            if !ClaudeClient.isConfigured { return (400, ["error": "No Claude API key configured"]) }
+            let rels = targets(obj)
+            if rels.isEmpty { return (400, ["error": "No photos matched"]) }
+            Task { await library.describe(rels: rels) }
+            return (202, ["started": true, "photos": rels.count])
+        case ("POST", "/library/xmp"):
+            if library.busy { return busy }
+            Task { await library.writeXMP(folder: obj["folder"] as? String) }
+            return (202, ["started": true])
+        case ("POST", "/library/settings"):
+            if let k = obj["anthropic_api_key"] as? String { ClaudeClient.Keychain.write(k) }
+            if let b = obj["auto_thumbnails"] as? Bool { library.autoThumbnails = b }
+            if let b = obj["auto_curate"] as? Bool { library.autoCurate = b }
+            if let b = obj["auto_ai_curate"] as? Bool { library.autoAICurate = b }
+            return (200, library.summaryJSON())
+        default:
+            return (404, ["error": "Unknown endpoint \(r.method) \(r.path)"])
+        }
+    }
+}
+
+extension ControlServer {
+    fileprivate func aiRoute(_ r: HTTPRequest) -> (Int, Any) {
+        let obj = ((try? JSONSerialization.jsonObject(with: r.body)) as? [String: Any]) ?? [:]
+        switch (r.method, r.path) {
+        case ("POST", "/ai/ui"):
+            if let t = obj["tab"] as? String, ["import", "library"].contains(t) {
+                SyncEngine.defaults.set(t, forKey: "uiTab")
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            var out: [String: Any] = ["tab": SyncEngine.defaults.string(forKey: "uiTab") ?? "import"]
+            if let path = obj["snapshot"] as? String,
+               let win = NSApp.windows.first(where: { $0.isVisible && $0.contentView != nil && $0.title == "R5 Sync" }),
+               let view = win.contentView?.superview ?? win.contentView,
+               let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+                view.cacheDisplay(in: view.bounds, to: rep)
+                if let png = rep.representation(using: .png, properties: [:]) {
+                    try? png.write(to: URL(fileURLWithPath: path)); out["snapshot"] = path
+                }
+            }
+            return (200, out)
+        case ("GET", "/ai"):
+            return (200, AISettings.json)
+        case ("POST", "/ai"):
+            if let k = obj["api_key"] as? String { ClaudeClient.Keychain.write(k) }
+            if let m = obj["model"] as? String {
+                guard ClaudeClient.models.contains(where: { $0.0 == m }) else { return (400, ["error": "Unknown model \(m)"]) }
+                SyncEngine.defaults.set(m, forKey: "aiModel")
+            }
+            if let h = obj["house_style"] as? String { AISettings.houseStyle = h }
+            for (k, v) in obj["prompts"] as? [String: Any] ?? [:] where ["edit", "curate", "assistant"].contains(k) {
+                AISettings.setPrompt(k, (v as? String).flatMap { $0.isEmpty ? nil : $0 })
+            }
+            return (200, AISettings.json)
+        case ("POST", "/ai/presets"):
+            guard let n = obj["name"] as? String, let i = obj["instruction"] as? String else {
+                return (400, ["error": "name and instruction required"])
+            }
+            AISettings.savePreset(.init(name: n, instruction: i, referencePath: obj["reference_path"] as? String))
+            return (200, AISettings.json)
+        case ("POST", "/ai/presets/delete"):
+            AISettings.deletePreset(obj["name"] as? String ?? "")
+            return (200, AISettings.json)
+        case ("GET", "/assistant"):
+            return (200, assistantJSON())
+        case ("POST", "/assistant"):
+            if assistant.running { return (409, ["error": "The assistant is busy"]) }
+            if obj["reset"] as? Bool == true { assistant.reset() }
+            guard let p = obj["prompt"] as? String, !p.isEmpty else { return (200, assistantJSON()) }
+            if !ClaudeClient.isConfigured { return (400, ["error": "No Claude API key configured"]) }
+            let start = assistant.transcript.count
+            Task { await assistant.ask(p) }
+            return (202, ["started": true, "transcript_from": start])
+        case ("POST", "/assistant/stop"):
+            assistant.stop(); return (200, ["stopping": assistant.running])
+        default:
+            return (404, ["error": "Unknown endpoint \(r.method) \(r.path)"])
+        }
+    }
+
+    private func assistantJSON() -> [String: Any] {
+        ["running": assistant.running, "cost_usd": (assistant.costUSD * 100).rounded() / 100,
+         "transcript": assistant.transcript.map { e -> [String: Any] in
+            let kind: String
+            switch e.kind { case .user: kind = "user"; case .assistant: kind = "assistant"; case .tool: kind = "tool"; case .error: kind = "error" }
+            return ["kind": kind, "text": e.text]
+         }]
+    }
+}
+
+fileprivate struct HTTPRequest {
     let method: String
     let path: String
     let query: [String: String]

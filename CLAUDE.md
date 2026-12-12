@@ -4,6 +4,8 @@ Swift package (no Xcode needed): `Sources/R5Sync/`. Build with `./build.sh --ins
 Files: `SyncEngine.swift` (discovery, planning, copy and verify), `Sources.swift` (camera via
 ImageCaptureCore, card via file system), `ControlServer.swift` (localhost HTTP API),
 `CLI.swift` (entry point and `r5sync` CLI), `App.swift` (SwiftUI), `USBProbe.swift` (IOKit).
+Library (post-import): `Library/` (catalog, thumbnails, curation, develop, Claude client, assistant)
+and `UI/` (library grid, viewer, sheets).
 
 ## Driving the app
 The GUI app holds the macOS camera permission, so **always go through the app**: the CLI and API
@@ -26,6 +28,26 @@ HTTP API (127.0.0.1:48751, JSON):
 - `POST /nas` mirrors to the NAS now. `GET /status` includes `nas` (enabled, share_url, mounted_at, last_result).
 - `POST /cancel`, `POST /rescan`
 - `POST /config` with `{"destination":..., "organize_by_date":bool, "auto_sync":bool, "range_preset":"all|last24h|last48h|last7d", "nas_url":"smb://host/Share" | "/Volumes/Share/sub" | "", "nas_subpath":"...", "nas_enabled":bool}`
+
+## Library and AI
+```sh
+r5sync library --json                         # counts + job state
+r5sync photos --filter best --json            # records: path, auto verdict, score, flag, ai note, caption, tags, edits
+r5sync search "blue dress" --json
+r5sync curate [--ai --yes]                    # on-device curation; --ai uses Claude (costs money)
+r5sync flag pick|hidden|clear PATH...
+r5sync export --filter picks --size 2048
+r5sync edit --preset "Warm film" PATH... --yes  # new copies in DAY/Edits/ + recipe .json
+r5sync ask "…"                                 # in-app Claude assistant with library tools
+```
+- Paths are library-relative: `2026-12-12/4P0A6014.CR3`. Originals are never modified.
+- `POST /library/render {"path", "recipe"}` applies an explicit recipe for free (no Claude call).
+  Recipe keys: exposure (EV), temperature (K shift, + warmer), tint (+ magenta), contrast, highlights,
+  shadows, whites, blacks, vibrance, saturation (−100…100), clarity, sharpening, noiseReduction,
+  vignette (0…100), straighten (°), crop {x,y,width,height} normalized top-left.
+- `POST /ai/ui {"tab":"library","snapshot":"/tmp/x.png"}` saves a PNG of the window, to check the UI.
+- Library jobs run one at a time (409 if busy); poll `GET /library` until `job` is null.
+- Paid actions: the CLI refuses non-interactive spends over $0.50 without `--yes`.
 
 ## Gotchas
 - NAS mirror = `destination` → share, matched by relative path and size. Sync results carry a `nas` object.
