@@ -8,7 +8,7 @@ let package = Package(
         .executableTarget(
             name: "R5Sync",
             path: "Sources/R5Sync",
-            linkerSettings: [.linkedFramework("ImageCaptureCore"), .linkedFramework("NetFS")]
+            linkerSettings: [.linkedFramework("ImageCaptureCore"), .linkedFramework("NetFS"), .linkedFramework("Photos")]
         )
     ]
 )

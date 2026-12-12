@@ -87,17 +87,17 @@ enum Curator {
 
     /// Groups bursts/near-duplicates, scores each frame and picks winners. `items` must be sorted by time.
     static func decide(_ items: [(rel: String, date: Date?, a: PhotoAnalysis, fp: VNFeaturePrintObservation?)],
-                       t: Thresholds = Thresholds()) -> [String: Decision] {
+                       t: Thresholds = Thresholds(), taste: TasteModel? = nil) -> [String: Decision] {
         guard !items.isEmpty else { return [:] }
         let focusValues = items.map(\.a.focusSharpness).sorted()
         let median = focusValues[focusValues.count / 2]
 
         func score(_ a: PhotoAnalysis) -> Double {
-            let aes = ((a.aesthetic ?? 0) + 1) / 2                                  // 0…1
-            let sharp = 1 / (1 + exp(-(a.focusSharpness - median) / 0.4))          // 0…1, 0.5 at median
-            let face = a.faceQuality ?? aes
-            let exposurePenalty = min(1, a.clippedHighlights * 1.5 + max(0, a.crushedShadows - 0.2))
-            return max(0, min(100, 100 * (0.45 * aes + 0.35 * sharp + 0.2 * face) - 30 * exposurePenalty))
+            let f = TasteModel.features(a, median: median)
+            let base = max(0, min(100, 100 * (0.45 * f[0] + 0.35 * f[1] + 0.2 * f[2]) - 30 * f[3]))
+            // Blend in what the photographer actually keeps, once there's enough of their own flags to learn from.
+            if let taste, taste.usable { return 0.4 * base + 0.6 * 100 * taste.probability(f) }
+            return base
         }
 
         func hideReason(_ a: PhotoAnalysis, groupBest: Double, groupSize: Int) -> AutoVerdict? {
@@ -234,5 +234,60 @@ struct PixelStats {
         }
         let mean = sum / n
         return log(1 + max(0, sumSq / n - mean * mean))
+    }
+}
+
+
+/// A tiny logistic-regression model of the photographer's taste, trained on their own picks (1) and hides (0).
+/// Features are the same on-device measurements the default score uses, so it simply re-weights them.
+struct TasteModel: Codable {
+    var weights: [Double]
+    var bias: Double
+    var positives: Int
+    var negatives: Int
+    var trained: Date
+
+    var usable: Bool { positives >= 8 && negatives >= 8 }
+
+    /// [aesthetic 0…1, subject sharpness vs. batch 0…1, face quality 0…1, exposure problems 0…1, has faces, brightness]
+    static func features(_ a: PhotoAnalysis, median: Double) -> [Double] {
+        let aes = ((a.aesthetic ?? 0) + 1) / 2
+        let sharp = 1 / (1 + exp(-(a.focusSharpness - median) / 0.4))
+        let face = a.faceQuality ?? aes
+        let exposure = min(1, a.clippedHighlights * 1.5 + max(0, a.crushedShadows - 0.2))
+        return [aes, sharp, face, exposure, a.faceCount > 0 ? 1 : 0, a.meanLuma]
+    }
+
+    func probability(_ x: [Double]) -> Double {
+        let z = zip(weights, x).reduce(bias) { $0 + $1.0 * $1.1 }
+        return 1 / (1 + exp(-z))
+    }
+
+    /// Fits on labeled examples (balanced class weights, L2), or nil without enough of both kinds.
+    static func train(_ examples: [(x: [Double], keep: Bool)]) -> TasteModel? {
+        let pos = examples.filter(\.keep).count, neg = examples.count - pos
+        guard pos >= 8, neg >= 8 else { return nil }
+        let n = examples.first?.x.count ?? 0
+        var w = [Double](repeating: 0, count: n), b = 0.0
+        let wPos = Double(examples.count) / (2 * Double(pos)), wNeg = Double(examples.count) / (2 * Double(neg))
+        for _ in 0..<800 {
+            var gw = [Double](repeating: 0, count: n), gb = 0.0
+            for e in examples {
+                let z = zip(w, e.x).reduce(b) { $0 + $1.0 * $1.1 }
+                let p = 1 / (1 + exp(-z))
+                let err = (p - (e.keep ? 1 : 0)) * (e.keep ? wPos : wNeg)
+                for i in 0..<n { gw[i] += err * e.x[i] }
+                gb += err
+            }
+            let m = Double(examples.count)
+            for i in 0..<n { w[i] -= 0.5 * (gw[i] / m + 0.01 * w[i]) }
+            b -= 0.5 * gb / m
+        }
+        return TasteModel(weights: w, bias: b, positives: pos, negatives: neg, trained: Date())
+    }
+
+    static var saved: TasteModel? {
+        get { SyncEngine.defaults.data(forKey: "tasteModel").flatMap { try? JSONDecoder().decode(TasteModel.self, from: $0) } }
+        set { SyncEngine.defaults.set(newValue.flatMap { try? JSONEncoder().encode($0) }, forKey: "tasteModel") }
     }
 }

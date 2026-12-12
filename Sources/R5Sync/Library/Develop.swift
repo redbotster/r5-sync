@@ -3,6 +3,7 @@ import CoreImage
 import CoreImage.CIFilterBuiltins
 import ImageIO
 import UniformTypeIdentifiers
+import Vision
 
 /// A non-destructive set of adjustments, relative to the camera's as-shot rendering.
 /// All values are 0 for "no change". This is what AI edits produce (and what gets saved next to
@@ -24,6 +25,12 @@ struct EditRecipe: Codable, Equatable {
     var vignette: Double = 0        // 0…100 (darken edges)
     var straighten: Double = 0      // degrees, −15…+15 (positive = rotate counter-clockwise)
     var crop: CropRect = .full      // normalized, origin top-left
+    // Subject-aware (local) adjustments. The subject mask comes from Vision (people and foreground objects).
+    var subjectExposure: Double = 0     // EV, −2…+2, applied to the subject only
+    var backgroundExposure: Double = 0  // EV, −2…+2, applied to everything else
+    var backgroundSaturation: Double = 0 // −100…+100 for the background (e.g. tame a colored crowd)
+    var backgroundBlur: Double = 0      // 0…100, soften a busy background
+    var hasLocal: Bool { subjectExposure != 0 || backgroundExposure != 0 || backgroundSaturation != 0 || backgroundBlur != 0 }
 
     struct CropRect: Codable, Equatable {
         var x: Double, y: Double, width: Double, height: Double
@@ -41,6 +48,8 @@ struct EditRecipe: Codable, Equatable {
         highlights = d(.highlights); shadows = d(.shadows); whites = d(.whites); blacks = d(.blacks)
         vibrance = d(.vibrance); saturation = d(.saturation); clarity = d(.clarity); sharpening = d(.sharpening)
         noiseReduction = d(.noiseReduction); vignette = d(.vignette); straighten = d(.straighten)
+        subjectExposure = d(.subjectExposure); backgroundExposure = d(.backgroundExposure)
+        backgroundSaturation = d(.backgroundSaturation); backgroundBlur = d(.backgroundBlur)
         crop = (try? c.decodeIfPresent(CropRect.self, forKey: .crop)).flatMap { $0 } ?? .full
     }
 
@@ -53,6 +62,8 @@ struct EditRecipe: Codable, Equatable {
         r.whites = c(whites, -100, 100); r.blacks = c(blacks, -100, 100); r.vibrance = c(vibrance, -100, 100)
         r.saturation = c(saturation, -100, 100); r.clarity = c(clarity, 0, 100); r.sharpening = c(sharpening, 0, 100)
         r.noiseReduction = c(noiseReduction, 0, 100); r.vignette = c(vignette, 0, 100); r.straighten = c(straighten, -15, 15)
+        r.subjectExposure = c(subjectExposure, -2, 2); r.backgroundExposure = c(backgroundExposure, -2, 2)
+        r.backgroundSaturation = c(backgroundSaturation, -100, 100); r.backgroundBlur = c(backgroundBlur, 0, 100)
         var k = crop
         k.x = c(k.x, 0, 0.95); k.y = c(k.y, 0, 0.95)
         k.width = c(k.width, 0.05, 1 - k.x); k.height = c(k.height, 0.05, 1 - k.y)
@@ -87,6 +98,7 @@ enum Develop {
             f.exposure += Float(r.exposure)
             f.neutralTemperature += Float(r.temperature)
             f.neutralTint += Float(r.tint)
+            if f.isLensCorrectionSupported { f.isLensCorrectionEnabled = true }   // distortion/vignetting from lens profile
             if f.isLuminanceNoiseReductionSupported { f.luminanceNoiseReductionAmount = Float(r.noiseReduction / 100) }
             guard let out = f.outputImage else { throw SyncError("Couldn't decode RAW \(url.lastPathComponent)") }
             img = out
@@ -120,6 +132,7 @@ enum Develop {
             }
         }
         img = applyTone(img, r)
+        if r.hasLocal { img = applyLocal(img, r) }
         img = applyGeometry(img, r)
         guard let cg = context.createCGImage(img, from: img.extent.integral, format: .RGBA8, colorSpace: outputSpace) else {
             throw SyncError("Render failed for \(url.lastPathComponent)")
@@ -179,6 +192,52 @@ enum Develop {
             ]).cropped(to: ext)
         }
         return img
+    }
+
+    /// Soft mask of the main subject(s) at the image's extent (white = subject), or nil if none found.
+    static func subjectMask(for img: CIImage) -> CIImage? {
+        let ext = img.extent
+        let scale = min(1, 1024 / max(ext.width, ext.height))
+        let small = img.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        guard let cg = context.createCGImage(small, from: small.extent.integral, format: .RGBA8,
+                                             colorSpace: CGColorSpace(name: CGColorSpace.sRGB)) else { return nil }
+        let handler = VNImageRequestHandler(cgImage: cg)
+        var maskBuffer: CVPixelBuffer?
+        let fg = VNGenerateForegroundInstanceMaskRequest()
+        if (try? handler.perform([fg])) != nil, let obs = fg.results?.first, !obs.allInstances.isEmpty {
+            maskBuffer = try? obs.generateScaledMaskForImage(forInstances: obs.allInstances, from: handler)
+        }
+        if maskBuffer == nil {
+            let person = VNGeneratePersonSegmentationRequest()
+            person.qualityLevel = .accurate
+            if (try? handler.perform([person])) != nil { maskBuffer = person.results?.first?.pixelBuffer }
+        }
+        guard let mb = maskBuffer else { return nil }
+        var mask = CIImage(cvPixelBuffer: mb)
+        mask = mask.transformed(by: CGAffineTransform(scaleX: ext.width / mask.extent.width, y: ext.height / mask.extent.height))
+            .transformed(by: CGAffineTransform(translationX: ext.minX, y: ext.minY))
+        // Feather the edge so local adjustments don't leave halos.
+        return mask.clampedToExtent()
+            .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: max(ext.width, ext.height) / 400])
+            .cropped(to: ext)
+    }
+
+    static func applyLocal(_ input: CIImage, _ r: EditRecipe) -> CIImage {
+        guard let mask = subjectMask(for: input) else { return input }
+        let ext = input.extent
+        var subject = input, background = input
+        if r.subjectExposure != 0 { subject = subject.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: r.subjectExposure]) }
+        if r.backgroundExposure != 0 { background = background.applyingFilter("CIExposureAdjust", parameters: [kCIInputEVKey: r.backgroundExposure]) }
+        if r.backgroundSaturation != 0 {
+            background = background.applyingFilter("CIColorControls", parameters: [kCIInputSaturationKey: 1 + r.backgroundSaturation / 100])
+        }
+        if r.backgroundBlur > 0 {
+            background = background.clampedToExtent()
+                .applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: max(ext.width, ext.height) / 150 * r.backgroundBlur / 100])
+                .cropped(to: ext)
+        }
+        return subject.applyingFilter("CIBlendWithMask", parameters: [kCIInputBackgroundImageKey: background, kCIInputMaskImageKey: mask])
+            .cropped(to: ext)
     }
 
     private static func applyGeometry(_ input: CIImage, _ r: EditRecipe) -> CIImage {

@@ -22,6 +22,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSHighResolutionCapable</key><true/>
   <key>NSCameraUsageDescription</key><string>R5 Sync reads photos from your connected camera.</string>
   <key>NSRemovableVolumesUsageDescription</key><string>R5 Sync copies photos from memory cards.</string>
+  <key>NSPhotoLibraryUsageDescription</key><string>R5 Sync adds your picks to albums in Photos when you ask it to.</string>
+  <key>NSPhotoLibraryAddUsageDescription</key><string>R5 Sync adds your picks to Photos when you ask it to.</string>
 </dict></plist>
 PLIST
 # Ad-hoc sign with an identifier-based requirement so macOS privacy permissions survive rebuilds.

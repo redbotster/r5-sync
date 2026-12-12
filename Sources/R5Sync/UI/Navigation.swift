@@ -1,0 +1,386 @@
+import SwiftUI
+import AppKit
+
+/// Where the user is in the app. One shared object drives the sidebar, the menus, ⌘K and the HTTP API.
+@MainActor
+final class Navigator: ObservableObject {
+    enum Place: Hashable {
+        case importer
+        case collection(LibraryFilter)
+        case shoot(String)
+
+        var key: String {
+            switch self {
+            case .importer: return "import"
+            case .collection(let f): return "c:" + f.rawValue
+            case .shoot(let d): return "d:" + d
+            }
+        }
+        init?(key: String) {
+            if key == "import" { self = .importer }
+            else if key.hasPrefix("c:"), let f = LibraryFilter(rawValue: String(key.dropFirst(2))) { self = .collection(f) }
+            else if key.hasPrefix("d:") { self = .shoot(String(key.dropFirst(2))) }
+            else if key == "library" { self = .collection(.all) }
+            else { return nil }
+        }
+    }
+
+    @Published var place: Place {
+        didSet {
+            guard place != oldValue else { return }
+            if !navigatingHistory { back.append(oldValue); forward.removeAll() }
+            SyncEngine.defaults.set(place.key, forKey: "uiNav")
+            viewer = nil
+            scope = .all
+            selection = []
+        }
+    }
+    /// Filter inside a shoot (All / Best / Picks / …).
+    @Published var scope: LibraryFilter = .all
+    /// The photo open in the viewer (nil = grid).
+    @Published var viewer: String?
+    @Published var selection = Set<String>()
+    @Published var showPalette = false
+    @Published var showAssistant = false
+    @Published var showShortcuts = false
+    @Published var jumpToSection: String?
+    @Published var query = ""
+
+    private var back: [Place] = []
+    private var forward: [Place] = []
+    private var navigatingHistory = false
+    var canGoBack: Bool { viewer != nil || !back.isEmpty }
+    var canGoForward: Bool { !forward.isEmpty }
+
+    init() {
+        place = Place(key: SyncEngine.defaults.string(forKey: "uiNav") ?? "") ?? .importer
+        NotificationCenter.default.addObserver(forName: .r5Navigate, object: nil, queue: .main) { [weak self] n in
+            guard let key = n.object as? String, let p = Place(key: key) else { return }
+            Task { @MainActor in self?.place = p }
+        }
+    }
+
+    /// The folder + filter the library grid shows for the current place.
+    var folder: String? { if case .shoot(let d) = place { return d }; return nil }
+    var filter: LibraryFilter {
+        switch place {
+        case .collection(let f): return f
+        case .shoot: return scope
+        case .importer: return .all
+        }
+    }
+
+    func goBack() {
+        if viewer != nil { viewer = nil; return }
+        guard let p = back.popLast() else { return }
+        forward.append(place)
+        navigatingHistory = true; place = p; navigatingHistory = false
+    }
+
+    func goForward() {
+        guard let p = forward.popLast() else { return }
+        back.append(place)
+        navigatingHistory = true; place = p; navigatingHistory = false
+    }
+
+    func open(_ rel: String) {
+        // Reveal the photo where it lives if the current view doesn't contain it.
+        viewer = rel
+        selection = [rel]
+    }
+}
+
+extension Notification.Name {
+    /// Object: a navigator place key ("import", "c:best", "d:2026-12-12").
+    static let r5Navigate = Notification.Name("r5Navigate")
+}
+
+// MARK: - Main window
+
+struct MainView: View {
+    @EnvironmentObject var engine: SyncEngine
+    @EnvironmentObject var library: LibraryEngine
+    @EnvironmentObject var nav: Navigator
+
+    var body: some View {
+        NavigationSplitView {
+            Sidebar()
+                .navigationSplitViewColumnWidth(min: 200, ideal: 230, max: 320)
+        } detail: {
+            Group {
+                switch nav.place {
+                case .importer: ImportView()
+                default: LibraryView()
+                }
+            }
+        }
+        .inspector(isPresented: $nav.showAssistant) {
+            AssistantPanel().inspectorColumnWidth(min: 320, ideal: 380, max: 560)
+        }
+        .sheet(isPresented: $nav.showPalette) { CommandPalette() }
+        .sheet(isPresented: $nav.showShortcuts) { ShortcutsSheet() }
+        .overlay(alignment: .bottom) {
+            if let m = library.lastMessage, library.job == nil {
+                Text(m).font(.callout).padding(.horizontal, 12).padding(.vertical, 6)
+                    .background(.regularMaterial, in: Capsule()).padding(.bottom, 12)
+                    .transition(.opacity)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+}
+
+// MARK: - Sidebar
+
+struct Sidebar: View {
+    @EnvironmentObject var engine: SyncEngine
+    @EnvironmentObject var library: LibraryEngine
+    @EnvironmentObject var nav: Navigator
+
+    private var newFiles: Int { engine.stats.values.reduce(0) { $0 + $1.newFiles } }
+
+    private func count(_ f: LibraryFilter) -> Int {
+        _ = library.revision
+        return library.catalog.records.values.filter { f.matches($0) }.count
+    }
+
+    var body: some View {
+        List(selection: Binding<Navigator.Place?>(get: { nav.place }, set: { if let p = $0 { nav.place = p } })) {
+            Section {
+                HStack {
+                    Label(engine.syncing ? "Importing…" : "Import", systemImage: engine.sources.isEmpty ? "camera" : "camera.fill")
+                    Spacer()
+                    if engine.syncing {
+                        ProgressView(value: Double(engine.progress.index), total: Double(max(engine.progress.total, 1)))
+                            .frame(width: 44).controlSize(.small)
+                    }
+                }
+                .badge(engine.syncing ? 0 : newFiles)
+                .tag(Navigator.Place.importer)
+            }
+            Section("Library") {
+                row(.all, "All Photos", "photo.on.rectangle")
+                row(.best, "Best of Set", "crown")
+                row(.picks, "Picks", "star")
+                row(.edited, "Edited", "wand.and.stars")
+                if count(.videos) > 0 { row(.videos, "Videos", "video") }
+                row(.hidden, "Hidden", "eye.slash")
+            }
+            Section("Shoots") {
+                ForEach(library.catalog.folders, id: \.name) { f in
+                    Label(Self.dayTitle(f.name), systemImage: "calendar")
+                        .badge(library.catalog.records.values.filter { $0.folder == f.name && !$0.isHidden }.count)
+                        .tag(Navigator.Place.shoot(f.name))
+                        .help(f.name)
+                }
+            }
+        }
+        .listStyle(.sidebar)
+        .safeAreaInset(edge: .bottom) { activity }
+    }
+
+    private func row(_ f: LibraryFilter, _ title: String, _ icon: String) -> some View {
+        Label(title, systemImage: icon).badge(count(f)).tag(Navigator.Place.collection(f))
+    }
+
+    /// Always-visible progress of whatever is running, wherever you are.
+    @ViewBuilder private var activity: some View {
+        if let job = library.job {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(job.title).font(.caption).lineLimit(1)
+                HStack {
+                    ProgressView(value: Double(job.index), total: Double(max(job.total, 1))).controlSize(.small)
+                    Button { library.cancel() } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.borderless).help("Cancel")
+                }
+            }
+            .padding(10).background(.bar)
+        } else if engine.syncing {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Importing \(engine.progress.index) of \(engine.progress.total)").font(.caption)
+                ProgressView(value: Double(engine.progress.index), total: Double(max(engine.progress.total, 1))).controlSize(.small)
+            }
+            .padding(10).background(.bar)
+            .onTapGesture { nav.place = .importer }
+        }
+    }
+
+    static func dayTitle(_ folder: String) -> String {
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; f.locale = Locale(identifier: "en_US_POSIX")
+        guard let d = f.date(from: folder) else { return folder }
+        if Calendar.current.isDateInToday(d) { return "Today" }
+        if Calendar.current.isDateInYesterday(d) { return "Yesterday" }
+        let o = DateFormatter(); o.setLocalizedDateFormatFromTemplate("EEE MMM d yyyy")
+        return o.string(from: d)
+    }
+}
+
+// MARK: - Menu commands
+
+struct NavigationCommands: Commands {
+    @ObservedObject var nav: Navigator
+
+    var body: some Commands {
+        CommandMenu("Go") {
+            Button("Import") { nav.place = .importer }.keyboardShortcut("1")
+            Button("All Photos") { nav.place = .collection(.all) }.keyboardShortcut("2")
+            Button("Best of Set") { nav.place = .collection(.best) }.keyboardShortcut("3")
+            Button("Picks") { nav.place = .collection(.picks) }.keyboardShortcut("4")
+            Button("Edited") { nav.place = .collection(.edited) }.keyboardShortcut("5")
+            Button("Hidden") { nav.place = .collection(.hidden) }.keyboardShortcut("6")
+            Divider()
+            Button("Back") { nav.goBack() }.keyboardShortcut("[").disabled(!nav.canGoBack)
+            Button("Forward") { nav.goForward() }.keyboardShortcut("]").disabled(!nav.canGoForward)
+            Divider()
+            Button("Jump to…") { nav.showPalette = true }.keyboardShortcut("k")
+            Button(nav.showAssistant ? "Hide Claude" : "Ask Claude") { nav.showAssistant.toggle() }.keyboardShortcut("j")
+        }
+        CommandGroup(replacing: .help) {
+            Button("Keyboard Shortcuts") { nav.showShortcuts = true }.keyboardShortcut("/")
+        }
+    }
+}
+
+// MARK: - ⌘K palette
+
+struct CommandPalette: View {
+    @EnvironmentObject var library: LibraryEngine
+    @EnvironmentObject var engine: SyncEngine
+    @EnvironmentObject var nav: Navigator
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openSettings) private var openSettings
+    @State private var text = ""
+    @State private var index = 0
+    @FocusState private var focused: Bool
+
+    struct Item: Identifiable {
+        let id = UUID()
+        let title: String
+        let subtitle: String
+        let icon: String
+        let run: () -> Void
+    }
+
+    private var items: [Item] {
+        var all: [Item] = [
+            .init(title: "Import", subtitle: "Cameras and cards", icon: "camera") { nav.place = .importer },
+            .init(title: "All Photos", subtitle: "Library", icon: "photo.on.rectangle") { nav.place = .collection(.all) },
+            .init(title: "Best of Set", subtitle: "Library", icon: "crown") { nav.place = .collection(.best) },
+            .init(title: "Picks", subtitle: "Library", icon: "star") { nav.place = .collection(.picks) },
+            .init(title: "Edited", subtitle: "Library", icon: "wand.and.stars") { nav.place = .collection(.edited) },
+            .init(title: "Videos", subtitle: "Library", icon: "video") { nav.place = .collection(.videos) },
+            .init(title: "Hidden", subtitle: "Library", icon: "eye.slash") { nav.place = .collection(.hidden) },
+        ]
+        for f in library.catalog.folders {
+            all.append(.init(title: Sidebar.dayTitle(f.name), subtitle: "Shoot · \(f.count) photos", icon: "calendar") { nav.place = .shoot(f.name) })
+        }
+        all += [
+            .init(title: "Sync now", subtitle: "Action", icon: "arrow.down.circle") { engine.sync() },
+            .init(title: "Curate", subtitle: "Action · on this Mac", icon: "sparkles.rectangle.stack") {
+                Task { await library.curate(folder: nav.folder, ai: false) }
+            },
+            .init(title: "Ask Claude", subtitle: "Action", icon: "bubble.left.and.text.bubble.right") { nav.showAssistant = true },
+            .init(title: "Settings", subtitle: "Action", icon: "gearshape") { openSettings() },
+        ]
+        let q = text.trimmingCharacters(in: .whitespaces).lowercased()
+        guard !q.isEmpty else { return all }
+        var hits = all.filter { $0.title.lowercased().contains(q) || $0.subtitle.lowercased().contains(q) }
+        if q.count >= 2 {
+            for r in library.search(q).prefix(12) {
+                let rel = r.rel
+                hits.append(.init(title: r.name, subtitle: [r.caption, r.ai?.note, r.auto?.label].compactMap { $0 }.first ?? r.folder,
+                                  icon: r.isVideo ? "video" : "photo") {
+                    nav.place = .shoot(r.folder); nav.open(rel)
+                })
+            }
+        }
+        return hits
+    }
+
+    var body: some View {
+        let list = items
+        VStack(spacing: 0) {
+            HStack {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("Jump to a shoot, collection, photo or action…", text: $text)
+                    .textFieldStyle(.plain).font(.title3).focused($focused)
+                    .onSubmit { run(list) }
+            }
+            .padding(14)
+            Divider()
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(spacing: 2) {
+                        ForEach(Array(list.enumerated()), id: \.element.id) { i, item in
+                            HStack(spacing: 10) {
+                                Image(systemName: item.icon).frame(width: 22)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(item.title)
+                                    Text(item.subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                }
+                                Spacer()
+                                if i == index { Image(systemName: "return").foregroundStyle(.secondary) }
+                            }
+                            .padding(.horizontal, 10).padding(.vertical, 6)
+                            .background(i == index ? Color.accentColor.opacity(0.25) : .clear, in: RoundedRectangle(cornerRadius: 6))
+                            .contentShape(Rectangle())
+                            .onTapGesture { index = i; run(list) }
+                            .id(i)
+                        }
+                        if list.isEmpty { Text("No matches").foregroundStyle(.secondary).padding() }
+                    }
+                    .padding(6)
+                }
+                .onChange(of: index) { proxy.scrollTo(index) }
+            }
+        }
+        .frame(width: 560, height: 420)
+        .onAppear { focused = true }
+        .onChange(of: text) { index = 0 }
+        .onKeyPress(.downArrow) { index = min(index + 1, max(list.count - 1, 0)); return .handled }
+        .onKeyPress(.upArrow) { index = max(index - 1, 0); return .handled }
+        .onKeyPress(.escape) { dismiss(); return .handled }
+    }
+
+    private func run(_ list: [Item]) {
+        guard list.indices.contains(index) else { return }
+        let item = list[index]
+        dismiss()
+        DispatchQueue.main.async { item.run() }
+    }
+}
+
+
+struct ShortcutsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    private let groups: [(String, [(String, String)])] = [
+        ("Anywhere", [("⌘K", "Jump to a shoot, collection, photo or action"), ("⌘1 … ⌘6", "Import, All Photos, Best, Picks, Edited, Hidden"),
+                      ("⌘[  ⌘]", "Back / forward"), ("⌘J", "Ask Claude"), ("⌘F", "Search"), ("⌘,", "Settings")]),
+        ("Grid", [("Arrows", "Move selection (⇧ to extend)"), ("Return / Space / double-click", "Open"), ("P  X  U", "Pick, hide, back to automatic"),
+                  ("+  −", "Bigger / smaller thumbnails"), ("⌘-click, ⇧-click", "Multi-select"), ("Esc", "Clear selection")]),
+        ("Viewer", [("← →  or  ↑ ↓", "Previous / next photo"), ("P  X", "Pick or hide, then next"), ("U", "Back to automatic"), ("E", "AI edit"),
+                    ("Esc / Space", "Back to the grid"), ("+  −  0  1  Z", "Zoom in, out, fit, actual pixels, toggle"),
+                    ("Pinch, ⌘/⌥-scroll, double-click", "Zoom with the mouse"), ("Drag", "Pan when zoomed")]),
+    ]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Keyboard Shortcuts").font(.title2.bold())
+            ForEach(groups, id: \.0) { g in
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(g.0).font(.headline)
+                    Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 4) {
+                        ForEach(g.1, id: \.0) { k in
+                            GridRow {
+                                Text(k.0).font(.callout.monospaced()).foregroundStyle(.secondary)
+                                Text(k.1).font(.callout)
+                            }
+                        }
+                    }
+                }
+            }
+            HStack { Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.defaultAction) }
+        }
+        .padding(24).frame(width: 560)
+    }
+}

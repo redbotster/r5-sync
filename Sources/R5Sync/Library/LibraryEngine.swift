@@ -1,3 +1,5 @@
+import Photos
+import AVFoundation
 import Foundation
 import AppKit
 import Vision
@@ -23,6 +25,8 @@ struct ExportOptions: Codable {
     var format: OutputFormat = .jpeg
     var quality: Double = 0.85
     var fromRAW = false                // false = camera's embedded JPEG (fast); true = render the RAW
+    var destination: String? = nil     // absolute folder; nil = <day>/Exports/<size>px/
+    var useEdits = true                // export a photo's newest edit when it has one
     var folderName: String { maxPixel.map { "\($0)px" } ?? "full" }
 }
 
@@ -188,7 +192,7 @@ final class LibraryEngine: ObservableObject {
         let root = self.root
         let fpDir = catalog.metaDir.appendingPathComponent("fp", isDirectory: true)
         try? FileManager.default.createDirectory(at: fpDir, withIntermediateDirectories: true)
-        let all = catalog.sorted(folder: folder, filter: .all) + catalog.sorted(folder: folder, filter: .hidden)
+        let all = (catalog.sorted(folder: folder, filter: .all) + catalog.sorted(folder: folder, filter: .hidden)).filter { !$0.isVideo }
         let needAnalysis = all.filter { ($0.analysis?.version ?? 0) < PhotoAnalysis.currentVersion || !FileManager.default.fileExists(atPath: Self.fpURL(fpDir, $0.rel).path) }
         if onlyNew && needAnalysis.isEmpty && !ai { return }
 
@@ -210,6 +214,16 @@ final class LibraryEngine: ObservableObject {
         // Decide per day folder (one shoot = one batch).
         let byFolder = Dictionary(grouping: catalog.records.values.filter { folder == nil || $0.folder == folder }, by: \.folder)
         var hidden = 0, best = 0, groups = 0
+        // Learn from the photographer's own picks and hides (needs ≥ 8 of each).
+        let taste: TasteModel? = {
+            let labeled = catalog.records.values.filter { $0.flag != .none && $0.analysis != nil }
+            let all = catalog.records.values.compactMap { $0.analysis?.focusSharpness }.sorted()
+            guard !all.isEmpty else { return nil }
+            let med = all[all.count / 2]
+            let m = TasteModel.train(labeled.map { (TasteModel.features($0.analysis!, median: med), $0.flag == .pick) })
+            if let m { TasteModel.saved = m; log?.info("Curation: learned your taste from \(m.positives) picks and \(m.negatives) hides") }
+            return m ?? TasteModel.saved.flatMap { $0.usable ? $0 : nil }
+        }()
         for (_, recs) in byFolder {
             let sorted = recs.filter { $0.analysis != nil }
                 .sorted { ($0.captureDate ?? .distantPast, $0.rel) < ($1.captureDate ?? .distantPast, $1.rel) }
@@ -217,7 +231,7 @@ final class LibraryEngine: ObservableObject {
                 (rel: r.rel, date: r.captureDate, a: r.analysis!,
                  fp: (try? Data(contentsOf: Self.fpURL(fpDir, r.rel))).flatMap(Curator.unarchive))
             }
-            let decisions = Curator.decide(items)
+            let decisions = Curator.decide(items, taste: taste)
             groups += Set(decisions.values.map(\.group)).count
             for (rel, d) in decisions {
                 catalog.update(rel) { r in
@@ -228,6 +242,8 @@ final class LibraryEngine: ObservableObject {
                 if d.verdict == .best { best += 1 }
             }
         }
+        applyAIReviews(folder: folder)
+        computeScenes(fpDir: fpDir)
         catalog.save()
         revision += 1
         say("Curated: \(best) best-of-set, \(hidden) hidden (blurry/unusable), \(groups) moments")
@@ -235,6 +251,117 @@ final class LibraryEngine: ObservableObject {
     }
 
     nonisolated static func fpURL(_ dir: URL, _ rel: String) -> URL { dir.appendingPathComponent(rel + ".fp") }
+
+    /// Re-running the free local curation must not throw away Claude's earlier judgments: re-apply them on top.
+    private func applyAIReviews(folder: String?) {
+        let recs = catalog.records.values.filter { (folder == nil || $0.folder == folder) && $0.ai != nil }
+        let foldersWithAIBest = Set(recs.filter { $0.ai?.bestOfSet == true }.map(\.folder))
+        for r in recs {
+            guard let ai = r.ai else { continue }
+            catalog.update(r.rel) { x in
+                if ai.note.hasPrefix("Rescued"), x.auto?.hides == true, x.auto != .utility { x.auto = .keep }
+                if let rank = ai.rank {
+                    if rank == 1, x.auto == .similar || x.auto == .keep { x.auto = .groupPick }
+                    if rank > 1, x.auto == .groupPick || x.auto == .best { x.auto = .similar }
+                }
+            }
+        }
+        // Where Claude chose the best of a shoot, its choice replaces the local one.
+        for r in catalog.records.values where foldersWithAIBest.contains(r.folder) {
+            if r.ai?.bestOfSet == true, r.auto?.hides != true { catalog.update(r.rel) { $0.auto = .best } }
+            else if r.auto == .best { catalog.update(r.rel) { $0.auto = .groupPick } }
+        }
+    }
+
+    // MARK: Scenes
+
+    /// Splits each shoot into scenes (routines, sets, locations): a new scene starts after a long pause, or after a
+    /// shorter pause when the picture changes a lot (new costume, lighting, place).
+    func computeScenes(fpDir: URL) {
+        var names = sceneNames
+        var namesChanged = false
+        for f in catalog.folders {
+            let recs = catalog.records.values.filter { $0.folder == f.name }
+                .sorted { ($0.captureDate ?? .distantPast, $0.rel) < ($1.captureDate ?? .distantPast, $1.rel) }
+            // 1. Raw segments.
+            var segments: [[PhotoRecord]] = []
+            var prevDate: Date?
+            var prevFP: VNFeaturePrintObservation?
+            for r in recs {
+                let fp = r.isVideo ? nil : (try? Data(contentsOf: Self.fpURL(fpDir, r.rel))).flatMap(Curator.unarchive)
+                var split = segments.isEmpty
+                if let pd = prevDate, let d = r.captureDate {
+                    let gap = d.timeIntervalSince(pd)
+                    var dist: Float = 0
+                    if let a = prevFP, let b = fp { try? a.computeDistance(&dist, to: b) }
+                    if gap > 150 || (gap > 40 && dist > 0.6) { split = true }
+                }
+                if split { segments.append([r]) } else { segments[segments.count - 1].append(r) }
+                prevDate = r.captureDate ?? prevDate
+                if fp != nil { prevFP = fp }
+            }
+            // 2. Fold tiny segments (stray frames between routines) into the previous one (or the next, at the start).
+            var merged: [[PhotoRecord]] = []
+            for seg in segments {
+                if seg.count < 4, !merged.isEmpty { merged[merged.count - 1] += seg } else { merged.append(seg) }
+            }
+            if merged.count > 1, merged[0].count < 4 { merged[1] = merged[0] + merged[1]; merged.removeFirst() }
+            // 3. Store; scene names no longer match if the numbering changed.
+            var changed = false
+            for (n, seg) in merged.enumerated() {
+                for r in seg where r.scene != n + 1 { catalog.update(r.rel) { $0.scene = n + 1 }; changed = true }
+            }
+            if changed {
+                for k in names.keys where k.hasPrefix(f.name + "#") { names.removeValue(forKey: k) }
+                namesChanged = true
+            }
+        }
+        if namesChanged { sceneNames = names }
+    }
+
+    /// Optional names for scenes, keyed "folder#scene" (stored in .r5sync/scenes.json).
+    var sceneNames: [String: String] {
+        get { (try? Data(contentsOf: catalog.metaDir.appendingPathComponent("scenes.json")))
+                .flatMap { try? JSONDecoder().decode([String: String].self, from: $0) } ?? [:] }
+        set { try? JSONEncoder().encode(newValue).write(to: catalog.metaDir.appendingPathComponent("scenes.json")); revision += 1 }
+    }
+
+    /// Claude names each scene from its best frame (one request per shoot, ≈ $0.05).
+    func nameScenes(folder: String?) async {
+        guard let auth = ClaudeClient.resolveAuth() else { say("Add a Claude API key in Settings first"); return }
+        let client = ClaudeClient(auth: auth)
+        let folders = catalog.folders.map(\.name).filter { folder == nil || $0 == folder }
+        guard begin("scenes", "Naming scenes…", total: folders.count) else { return }
+        var names = sceneNames
+        var usd = 0.0
+        for f in folders where !cancelRequested {
+            job?.current = f
+            let byScene = Dictionary(grouping: catalog.records.values.filter { $0.folder == f && $0.scene != nil && !$0.isVideo }, by: { $0.scene! })
+            var parts: [ClaudeClient.ImagePart] = []
+            for (sc, recs) in byScene.sorted(by: { $0.key < $1.key }) {
+                guard let best = recs.filter({ !$0.isHidden }).max(by: { ($0.score ?? 0) < ($1.score ?? 0) }) ?? recs.first,
+                      let jpg = ClaudeClient.jpeg(from: ThumbnailCache.previewURL(root: root, rel: best.rel), maxPixel: 384) else { continue }
+                parts.append(.init(label: "Scene \(sc) (\(recs.count) photos):", jpeg: jpg))
+            }
+            guard !parts.isEmpty else { continue }
+            let schema: [String: Any] = ["type": "object", "additionalProperties": false, "required": ["scenes"],
+                "properties": ["scenes": ["type": "array", "items": ["type": "object", "additionalProperties": false,
+                    "required": ["scene", "name"], "properties": ["scene": ["type": "integer"], "name": ["type": "string"]]]]]]
+            do {
+                let (json, usage) = try await client.structured(
+                    system: Self.withHouseStyle("You label sections of a photo shoot for quick navigation. Names are 2–5 words, concrete and distinguishing (costume colors, activity, place), e.g. “Red-and-black solo”, “Parasol group number”, “Warm-up”. No people's names."),
+                    images: parts, prompt: "Name each scene.", schema: schema, effort: "low")
+                usd += ClaudeClient.usd(usage)
+                for s in json["scenes"] as? [[String: Any]] ?? [] {
+                    if let n = s["scene"] as? Int, let name = s["name"] as? String { names["\(f)#\(n)"] = name }
+                }
+            } catch { log?.warn("Naming scenes failed: \(error.localizedDescription)") }
+            job?.index += 1
+        }
+        sceneNames = names
+        job?.costUSD = usd
+        finish(String(format: "Named scenes (≈ $%.2f)", usd))
+    }
 
     /// Cost estimate for AI curation of a folder (or all).
     func aiCurateEstimate(folder: String?) -> (images: Int, usd: Double) {
@@ -389,15 +516,21 @@ final class LibraryEngine: ObservableObject {
     // MARK: Exports (smaller versions)
 
     func export(rels: [String], options: ExportOptions) async {
+        let rels = rels.filter { !Catalog.isVideo($0) }
         let root = self.root
         guard begin("export", "Exporting \(rels.count) photo(s) at \(options.folderName)…", total: rels.count) else { return }
         let made = ResultBox2()
+        let edits = Dictionary(uniqueKeysWithValues: rels.map { ($0, options.useEdits ? catalog[$0]?.edits.last(where: { !Catalog.isVideo($0) }) : nil) })
+        let customDir = options.destination.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath, isDirectory: true) }
         await forEach(rels, width: options.fromRAW ? 2 : 4, name: { $0 }) { rel in
-            let src = root.appendingPathComponent(rel)
-            let dir = src.deletingLastPathComponent().appendingPathComponent("Exports/\(options.folderName)", isDirectory: true)
-            let base = src.deletingPathExtension().lastPathComponent
+            let original = root.appendingPathComponent(rel)
+            let editURL = edits[rel].flatMap { $0 }.map { root.appendingPathComponent($0) }
+            let src = editURL ?? original
+            let dir = customDir ?? original.deletingLastPathComponent().appendingPathComponent("Exports/\(options.folderName)", isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let base = original.deletingPathExtension().lastPathComponent
             let out = dir.appendingPathComponent("\(base).\(options.format.ext)")
-            let img = options.fromRAW
+            let img = (options.fromRAW && editURL == nil)
                 ? try Develop.render(src, recipe: EditRecipe(), maxPixel: options.maxPixel)
                 : try Develop.embeddedPreview(src, maxPixel: options.maxPixel)
             try Develop.write(img, to: out, format: options.format, quality: options.quality, metadataFrom: src)
@@ -406,7 +539,7 @@ final class LibraryEngine: ObservableObject {
         for (rel, outRel) in await made.items {
             catalog.update(rel) { r in if !r.exports.contains(outRel) { r.exports.append(outRel) } }
         }
-        finish("Exported \((job?.index ?? 0) - (job?.failed ?? 0)) photo(s) to Exports/\(options.folderName)")
+        finish("Exported \((job?.index ?? 0) - (job?.failed ?? 0)) photo(s) to \(options.destination ?? "Exports/\(options.folderName)")")
     }
 
     // MARK: AI edits
@@ -433,14 +566,18 @@ final class LibraryEngine: ObservableObject {
     lifts dark areas); clarity, sharpening, noiseReduction, vignette 0…100; straighten degrees −15…15 (positive rotates \
     counter-clockwise; use it only to level a visibly tilted horizon or architecture); crop x, y, width, height as fractions \
     of the frame with origin at top-left — use {0,0,1,1} for no crop, crop only when it clearly helps or is requested, and \
-    keep the original aspect ratio unless asked otherwise. The RAW holds about 2 stops more highlight and shadow detail \
+    keep the original aspect ratio unless asked otherwise. Local adjustments use an automatic subject mask (people and \
+    foreground objects): subjectExposure and backgroundExposure EV −2…2, backgroundSaturation −100…100, backgroundBlur \
+    0…100 — use them to make the subject pop against a dark or busy background, not as a substitute for global edits. \
+    Lens distortion and vignetting are corrected automatically. The RAW holds about 2 stops more highlight and shadow detail \
     than the preview. Be tasteful and natural; never overcook. Summarize what you changed in one sentence.
     """
 
     nonisolated static var editSchema: [String: Any] {
         let num: [String: Any] = ["type": "number"]
         let keys = ["exposure", "temperature", "tint", "contrast", "highlights", "shadows", "whites", "blacks", "vibrance",
-                    "saturation", "clarity", "sharpening", "noiseReduction", "vignette", "straighten"]
+                    "saturation", "clarity", "sharpening", "noiseReduction", "vignette", "straighten",
+                    "subjectExposure", "backgroundExposure", "backgroundSaturation", "backgroundBlur"]
         var props: [String: Any] = Dictionary(uniqueKeysWithValues: keys.map { ($0, num) })
         props["crop"] = ["type": "object", "additionalProperties": false, "required": ["x", "y", "width", "height"],
                          "properties": ["x": num, "y": num, "width": num, "height": num]]
@@ -449,7 +586,9 @@ final class LibraryEngine: ObservableObject {
     }
 
     /// Asks Claude for a recipe per photo and renders a NEW full-quality copy into <day>/Edits/. Originals are untouched.
-    func aiEdit(rels: [String], options: AIEditOptions) async {
+    func aiEdit(rels allRels: [String], options: AIEditOptions) async {
+        let rels = allRels.filter { !Catalog.isVideo($0) }
+        guard !rels.isEmpty else { say("AI edits work on photos; trim videos in the viewer"); return }
         guard let auth = ClaudeClient.resolveAuth() else { say("Add a Claude API key in Settings to use AI edits"); return }
         let client = ClaudeClient(auth: auth)
         let root = self.root
@@ -527,6 +666,94 @@ final class LibraryEngine: ObservableObject {
         catalog.update(rel) { $0.edits.append(outRel) }
         catalog.save(); revision += 1
         return outRel
+    }
+
+    // MARK: Sharing
+
+    /// The version to share: the newest edit if there is one, otherwise the original.
+    func shareURL(_ rel: String) -> URL {
+        if let e = catalog[rel]?.edits.last { return root.appendingPathComponent(e) }
+        return root.appendingPathComponent(rel)
+    }
+
+    /// Adds photos to an album in Apple Photos (created if needed). Uses edits when they exist.
+    func addToPhotosAlbum(rels: [String], album: String) async {
+        let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+        guard status == .authorized || status == .limited else {
+            say("Photos access was denied. Allow it in System Settings → Privacy & Security → Photos."); return
+        }
+        let urls = rels.map(shareURL)
+        do {
+            try await PHPhotoLibrary.shared().performChanges {
+                let fetch = PHAssetCollection.fetchAssetCollections(with: .album, subtype: .any, options: nil)
+                var existing: PHAssetCollection?
+                fetch.enumerateObjects { c, _, stop in if c.localizedTitle == album { existing = c; stop.pointee = true } }
+                let albumReq = existing.flatMap { PHAssetCollectionChangeRequest(for: $0) }
+                    ?? PHAssetCollectionChangeRequest.creationRequestForAssetCollection(withTitle: album)
+                var placeholders: [PHObjectPlaceholder] = []
+                for u in urls {
+                    let req = PHAssetCreationRequest.forAsset()
+                    let opts = PHAssetResourceCreationOptions(); opts.shouldMoveFile = false
+                    let type: PHAssetResourceType = Catalog.isVideo(u.lastPathComponent) ? .video : .photo
+                    req.addResource(with: type, fileURL: u, options: opts)
+                    if let p = req.placeholderForCreatedAsset { placeholders.append(p) }
+                }
+                albumReq.addAssets(placeholders as NSArray)
+            }
+            say("Added \(urls.count) to the Photos album “\(album)”")
+        } catch {
+            say("Couldn't add to Photos: \(error.localizedDescription)")
+        }
+    }
+
+    /// Copies photos into <NAS>/Albums/<name>/ (edits when they exist). Never deletes anything.
+    func copyToNASAlbum(rels: [String], album: String) async {
+        guard let target = log?.nasTarget else { say("Set up a NAS on the Import page first"); return }
+        let root: URL
+        do { root = try await target.resolveFolder(allowUI: true) } catch { say("NAS not reachable: \(error.localizedDescription)"); return }
+        let safe = album.replacingOccurrences(of: "/", with: "-")
+        let dir = root.appendingPathComponent("Albums", isDirectory: true).appendingPathComponent(safe, isDirectory: true)
+        guard begin("share", "Copying \(rels.count) to NAS album “\(safe)”…", total: rels.count) else { return }
+        let sources = rels.map(shareURL)
+        await forEach(sources, width: 2, name: { $0.lastPathComponent }) { src in
+            let fm = FileManager.default
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let dst = dir.appendingPathComponent(src.lastPathComponent)
+            let size = (try? fm.attributesOfItem(atPath: src.path)[.size] as? Int) ?? -1
+            if let have = try? fm.attributesOfItem(atPath: dst.path)[.size] as? Int, have == size { return }
+            let tmp = dir.appendingPathComponent(".r5sync-partial-\(UUID().uuidString)")
+            defer { try? fm.removeItem(at: tmp) }
+            try fm.copyItem(at: src, to: tmp)
+            if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
+            try fm.moveItem(at: tmp, to: dst)
+        }
+        finish("Copied \((job?.index ?? 0) - (job?.failed ?? 0)) to NAS album “\(safe)”")
+    }
+
+    // MARK: Video
+
+    /// Saves a trimmed copy of a clip into <day>/Edits/ without re-encoding.
+    func trimVideo(rel: String, start: CMTime, end: CMTime) async {
+        let src = root.appendingPathComponent(rel)
+        let dir = src.deletingLastPathComponent().appendingPathComponent("Edits", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let out = Develop.nextFreeURL(dir: dir, base: src.deletingPathExtension().lastPathComponent, suffix: "trim", ext: "mov")
+        guard let session = AVAssetExportSession(asset: AVURLAsset(url: src), presetName: AVAssetExportPresetPassthrough) else {
+            say("Can't trim this clip"); return
+        }
+        session.outputURL = out
+        session.outputFileType = .mov
+        session.timeRange = CMTimeRange(start: start, end: end)
+        say("Trimming \(src.lastPathComponent)…")
+        await session.export()
+        if session.status == .completed {
+            let outRel = String(out.path.dropFirst(root.path.count + 1))
+            catalog.update(rel) { $0.edits.append(outRel) }
+            catalog.save(); revision += 1
+            say("Saved trimmed copy: \(outRel)")
+        } else {
+            say("Trim failed: \(session.error?.localizedDescription ?? "unknown error")")
+        }
     }
 
     // MARK: AI captions & keywords
@@ -625,6 +852,7 @@ final class LibraryEngine: ObservableObject {
         if let c = r.caption { j["caption"] = c }
         if let k = r.keywords { j["keywords"] = k }
         if let t = r.analysis?.tags { j["tags"] = t }
+        if let sc = r.scene { j["scene"] = sc }
         if let ai = r.ai { j["ai"] = ["rank": ai.rank ?? NSNull(), "best_of_set": ai.bestOfSet, "note": ai.note] }
         if let a = r.analysis {
             j["analysis"] = ["sharpness": (a.focusSharpness * 100).rounded() / 100, "aesthetic": a.aesthetic ?? NSNull(),

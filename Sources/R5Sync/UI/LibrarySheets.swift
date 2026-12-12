@@ -5,13 +5,14 @@ import AppKit
 
 struct PhotoViewer: View {
     @EnvironmentObject var library: LibraryEngine
-    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject var nav: Navigator
     let rels: [String]
     @State var current: String
     @State private var showing: String?        // nil = original preview, else an edit's rel path
     @State private var recipe: EditRecipe?
     @State private var rendering = false
     @State private var showEdit = false
+    @StateObject private var zoom = ZoomState()
 
     init(rels: [String], current: String) {
         self.rels = rels
@@ -26,28 +27,33 @@ struct PhotoViewer: View {
             VStack(spacing: 0) {
                 ZStack {
                     Color.black
-                    if let showing {
-                        AsyncImageView(url: library.root.appendingPathComponent(showing), maxPixel: 2400)
+                    if record?.isVideo == true {
+                        VideoClipView(url: library.originalURL(current), rel: current)
+                    } else if let showing {
+                        let u = library.root.appendingPathComponent(showing)
+                        ZoomableImage(previewURL: u, fullURL: u, state: zoom)
                     } else {
-                        AsyncImageView(url: library.previewURL(current))
+                        ZoomableImage(previewURL: library.previewURL(current), fullURL: library.originalURL(current), state: zoom)
                     }
                 }
+                .overlay(alignment: .bottomTrailing) { if record?.isVideo != true { ZoomControls(state: zoom) } }
                 filmstrip
             }
             .frame(minWidth: 600)
             sidePanel.frame(minWidth: 280, idealWidth: 320, maxWidth: 380)
         }
-        .onKeyPress(.leftArrow) { step(-1); return .handled }
-        .onKeyPress(.rightArrow) { step(1); return .handled }
-        .onKeyPress(characters: .init(charactersIn: "pxu")) { k in
-            switch k.characters {
-            case "p": library.setFlag(.pick, for: [current]); step(1)
-            case "x": library.setFlag(.hidden, for: [current]); step(1)
-            default: library.setFlag(.none, for: [current])
+        .focusable().focused($focused).focusEffectDisabled()
+        .onAppear { focused = true; installKeys() }
+        .onDisappear { if let m = keyMonitor { NSEvent.removeMonitor(m); keyMonitor = nil } }
+        .onChange(of: current) { nav.selection = [current]; nav.viewer = current }
+        .toolbar {
+            ToolbarItemGroup(placement: .principal) {
+                Button { step(-1) } label: { Image(systemName: "chevron.backward.circle") }.disabled(index == 0).help("Previous (←)")
+                Text("\(index + 1) of \(rels.count)").monospacedDigit().foregroundStyle(.secondary)
+                Button { step(1) } label: { Image(systemName: "chevron.forward.circle") }.disabled(index >= rels.count - 1).help("Next (→)")
+                Button { nav.viewer = nil } label: { Label("Grid", systemImage: "square.grid.2x2") }.help("Back to the grid (Esc)")
             }
-            return .handled
         }
-        .onKeyPress(.escape) { dismiss(); return .handled }
         .task(id: current) { try? ThumbnailCache.build(root: library.root, rel: current); showing = nil; recipe = nil }
         .sheet(isPresented: $showEdit) { AIEditSheet(targets: [current]) }
     }
@@ -55,6 +61,40 @@ struct PhotoViewer: View {
     private func step(_ d: Int) {
         let i = index + d
         if rels.indices.contains(i) { current = rels[i] }
+    }
+
+    @FocusState private var focused: Bool
+    @State private var keyMonitor: Any?
+
+    /// Viewer shortcuts work no matter which view has focus (the zoomable image would otherwise eat the arrows),
+    /// except while typing in a text field.
+    private func installKeys() {
+        guard keyMonitor == nil else { return }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
+            if NSApp.keyWindow?.firstResponder is NSText { return e }       // typing (search, prompts)
+            if NSApp.keyWindow?.attachedSheet != nil { return e }           // a sheet is open
+            if e.modifierFlags.contains(.command) { return e }              // leave menu shortcuts alone
+            switch e.keyCode {
+            case 123, 126: step(-1); return nil                             // ← ↑
+            case 124, 125: step(1); return nil                              // → ↓
+            case 53: nav.viewer = nil; return nil                           // Esc
+            case 49: nav.viewer = nil; return nil                           // Space toggles back to grid
+            default: break
+            }
+            switch e.charactersIgnoringModifiers?.lowercased() {
+            case "p": library.setFlag(.pick, for: [current]); step(1)
+            case "x": library.setFlag(.hidden, for: [current]); step(1)
+            case "u": library.setFlag(.none, for: [current])
+            case "+", "=": zoom.zoomIn()
+            case "-", "_": zoom.zoomOut()
+            case "0": zoom.fit()
+            case "1": zoom.actualPixels()
+            case "z": zoom.toggle()
+            case "e": showEdit = true
+            default: return e
+            }
+            return nil
+        }
     }
 
     private var filmstrip: some View {
@@ -122,7 +162,7 @@ struct PhotoViewer: View {
                         }
                     }
                 }
-                Text("← → browse · P pick · X hide · U auto · Esc close").font(.caption).foregroundStyle(.secondary)
+                Button("Keyboard shortcuts  ⌘/") { nav.showShortcuts = true }.buttonStyle(.link).font(.caption)
             }
             .padding(14)
         }
@@ -292,6 +332,8 @@ struct ExportSheet: View {
     @State private var format: OutputFormat = .jpeg
     @State private var quality = 0.85
     @State private var fromRAW = false
+    @State private var useEdits = true
+    @State private var destination: URL?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -306,12 +348,24 @@ struct ExportSheet: View {
             }
             Picker("Format", selection: $format) { Text("JPEG").tag(OutputFormat.jpeg); Text("HEIC (smaller)").tag(OutputFormat.heic) }
             HStack { Text("Quality"); Slider(value: $quality, in: 0.5...1); Text("\(Int(quality * 100))").monospacedDigit() }
+            Toggle("Use the edited version when a photo has one", isOn: $useEdits)
             Toggle("Render from RAW (slower, best quality; otherwise uses the camera's JPEG)", isOn: $fromRAW)
+            HStack {
+                Text("Save to:")
+                Text(destination?.path ?? "Exports folder inside each shoot").foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                Spacer()
+                Button("Choose…") {
+                    let p = NSOpenPanel(); p.canChooseDirectories = true; p.canChooseFiles = false; p.canCreateDirectories = true
+                    if p.runModal() == .OK { destination = p.url }
+                }
+                if destination != nil { Button("Reset") { destination = nil } }
+            }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("Export") {
-                    let o = ExportOptions(maxPixel: size == 0 ? nil : size, format: format, quality: quality, fromRAW: fromRAW)
+                    let o = ExportOptions(maxPixel: size == 0 ? nil : size, format: format, quality: quality, fromRAW: fromRAW,
+                                          destination: destination?.path, useEdits: useEdits)
                     let t = targets
                     Task { await library.export(rels: t, options: o) }
                     dismiss()
@@ -488,5 +542,66 @@ struct AISettingsView: View {
         AISettings.setPrompt("edit", editPrompt == LibraryEngine.editSystem ? nil : editPrompt)
         AISettings.setPrompt("curate", curatePrompt == LibraryEngine.curateSystem ? nil : curatePrompt)
         AISettings.setPrompt("assistant", assistantPrompt == LibraryAssistant.defaultSystem ? nil : assistantPrompt)
+    }
+}
+
+
+// MARK: - Video
+
+import AVKit
+
+/// Plays a clip with the system controls; "Trim…" saves a trimmed copy (lossless, no re-encode) into Edits/.
+struct VideoClipView: NSViewRepresentable {
+    let url: URL
+    let rel: String
+    @EnvironmentObject var library: LibraryEngine
+
+    func makeNSView(context: Context) -> NSView {
+        let container = NSView()
+        let pv = AVPlayerView()
+        pv.controlsStyle = .floating
+        pv.showsSharingServiceButton = false
+        pv.player = AVPlayer(url: url)
+        pv.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(pv)
+        let trim = NSButton(title: "Trim…", target: context.coordinator, action: #selector(Coordinator.trim))
+        trim.bezelStyle = .rounded
+        trim.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(trim)
+        NSLayoutConstraint.activate([
+            pv.leadingAnchor.constraint(equalTo: container.leadingAnchor), pv.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            pv.topAnchor.constraint(equalTo: container.topAnchor), pv.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            trim.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -12),
+            trim.topAnchor.constraint(equalTo: container.topAnchor, constant: 12),
+        ])
+        context.coordinator.playerView = pv
+        return container
+    }
+
+    func updateNSView(_ v: NSView, context: Context) {
+        context.coordinator.parent = self
+        if let pv = context.coordinator.playerView, (pv.player?.currentItem?.asset as? AVURLAsset)?.url != url {
+            pv.player = AVPlayer(url: url)
+        }
+    }
+
+    static func dismantleNSView(_ v: NSView, coordinator: Coordinator) { coordinator.playerView?.player?.pause() }
+
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    @MainActor final class Coordinator: NSObject {
+        var parent: VideoClipView
+        weak var playerView: AVPlayerView?
+        init(parent: VideoClipView) { self.parent = parent }
+
+        @objc func trim() {
+            guard let pv = playerView, pv.canBeginTrimming else { return }
+            pv.beginTrimming { [weak self] result in
+                guard result == .okButton, let self, let item = pv.player?.currentItem else { return }
+                let start = item.reversePlaybackEndTime.isValid ? item.reversePlaybackEndTime : .zero
+                let end = item.forwardPlaybackEndTime.isValid ? item.forwardPlaybackEndTime : item.duration
+                Task { @MainActor in await self.parent.library.trimVideo(rel: self.parent.rel, start: start, end: end) }
+            }
+        }
     }
 }

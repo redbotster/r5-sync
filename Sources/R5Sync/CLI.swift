@@ -28,6 +28,8 @@ struct CLI {
       r5sync sync     [--json] [--timeout SEC] [--since WHEN] [--until WHEN]
                                                  Download everything not yet in the destination; waits until done.
                                                  WHEN = 48h, 7d, 90m, 2026-12-10, or ISO-8601. Default: the app's range setting.
+                      [--to nas | PATH]          Copy straight to the NAS / a folder, not the local library
+                                                 (all dates unless --since; resumes after a relaunch)
       r5sync nas      [--json]                   Copy the local library to the NAS now (skips what's already there)
       r5sync progress [--json]                   Progress of a running sync
       r5sync cancel                              Stop after the current file
@@ -46,8 +48,10 @@ struct CLI {
       r5sync curate   [--folder DAY] [--ai] [--yes]
                                                  Hide blurry/unusable, group bursts, pick best of set
       r5sync flag     pick|hidden|clear PATH...  Set or clear a flag
-      r5sync export   [--size 2048|full] [--format jpeg|heic] [--raw] [--folder DAY] [--filter F] [PATH...]
-                                                 Smaller copies into DAY/Exports/<size>px/
+      r5sync export   [--size 2048|full] [--format jpeg|heic] [--raw] [--to DIR] [--originals]
+                      [--folder DAY] [--filter F] [PATH...]
+                                                 Copies into DAY/Exports/<size>px/ (or --to DIR); uses each
+                                                 photo's newest edit unless --originals
       r5sync edit     [--prompt "..."] [--preset NAME] [--like PATH] [--folder DAY] [--filter F] [--yes] [PATH...]
                                                  AI develop from RAW into new copies in DAY/Edits/
       r5sync describe [--folder DAY] [--filter F] [PATH...]   AI captions + keywords
@@ -57,6 +61,7 @@ struct CLI {
       r5sync ai       [--key -] [--model ID] [--house-style "..."] [--json]
                                                  Show / set AI settings. --key - reads the API key from stdin.
       r5sync presets  [--add NAME --prompt "..." [--like PATH]] [--delete NAME]
+      r5sync mcp                                 MCP server on stdio (Claude Desktop / Claude Code / any MCP client)
       r5sync help
 
     --json  Machine-readable output. `sync --json` prints one JSON object per line
@@ -100,6 +105,7 @@ struct CLI {
             var body: [String: Any] = [:]
             if let v = value("--since") { body["since"] = v }
             if let v = value("--until") { body["until"] = v }
+            if let v = value("--to") { body["to"] = v }
             let (code, resp) = request("POST", "/sync", body: body)
             if code == 400 { fail(resp?["error"] as? String ?? "bad request", code: 64) }
             if code == 409 { fail(resp?["error"] as? String ?? "A sync is already running", code: 3) }
@@ -188,6 +194,9 @@ struct CLI {
             }
             exit(0)
 
+        case "mcp":
+            MCPServer(cli: self).run()
+
         case "library", "photos", "search", "thumbs", "curate", "flag", "export", "edit", "describe", "xmp", "ask", "ai", "presets":
             ensureApp()
             libraryCommand(cmd)
@@ -202,7 +211,7 @@ struct CLI {
     /// Positional args after the command, skipping flags and their values.
     private var positional: [String] {
         let valued: Set<String> = ["--folder", "--filter", "--limit", "--size", "--format", "--prompt", "--preset", "--like",
-                                   "--key", "--model", "--house-style", "--add", "--delete", "--timeout", "-n"]
+                                   "--key", "--model", "--house-style", "--add", "--delete", "--timeout", "-n", "--to", "--since", "--until", "--range", "--dest", "--nas-url", "--nas-subpath", "--nas", "--auto-sync"]
         var out: [String] = []; var i = 1
         while i < args.count {
             if valued.contains(args[i]) { i += 2; continue }
@@ -324,6 +333,8 @@ struct CLI {
             if let s = value("--size") { b["max_pixel"] = s == "full" ? 0 : (Int(s) ?? 2048) }
             if let f = value("--format") { b["format"] = f }
             if args.contains("--raw") { b["from_raw"] = true }
+            if let d = value("--to") { b["destination"] = (d as NSString).expandingTildeInPath }
+            if args.contains("--originals") { b["use_edits"] = false }
             let r = post("/library/export", b)
             if !json { print("Exporting \(r["photos"] ?? 0) photo(s) to \(r["folder"] ?? "")") }
             waitLibraryJob()
@@ -485,7 +496,7 @@ struct CLI {
         return last
     }
 
-    private func ensureApp(launch: Bool = true) {
+    func ensureApp(launch: Bool = true) {
         if ping() { return }
         guard launch else { fail("R5 Sync app is not running (start it, or run `r5sync status`)", code: 2) }
         var appURL = Bundle.main.bundleURL
@@ -500,9 +511,9 @@ struct CLI {
 
     private func ping() -> Bool { get("/help") != nil }
 
-    private func get(_ path: String) -> [String: Any]? { request("GET", path).1 }
+    func get(_ path: String) -> [String: Any]? { request("GET", path).1 }
 
-    private func request(_ method: String, _ path: String, body: [String: Any]? = nil) -> (Int, [String: Any]?) {
+    func request(_ method: String, _ path: String, body: [String: Any]? = nil) -> (Int, [String: Any]?) {
         var req = URLRequest(url: URL(string: "http://127.0.0.1:\(ControlServer.port)\(path)")!)
         req.httpMethod = method
         req.timeoutInterval = 10

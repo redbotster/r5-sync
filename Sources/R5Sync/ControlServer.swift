@@ -117,6 +117,15 @@ final class ControlServer {
                 }
                 if since != nil || until != nil { range = DateRange(since: since ?? nil, until: until ?? nil) }
             }
+            let o = ((try? JSONSerialization.jsonObject(with: r.body)) as? [String: Any]) ?? [:]
+            if let to = o["to"] as? String {
+                // Direct sync: straight to the NAS (or a folder), bypassing the local library. Defaults to all dates.
+                if to == "nas" && engine.nasTarget == nil { return (400, ["error": "No NAS set up"]) }
+                let job = SyncEngine.DirectSync(toNAS: to == "nas", path: to == "nas" ? nil : to,
+                                                since: range?.since, until: range?.until)
+                Task { await engine.syncDirect(job) }
+                return (202, ["started": true, "to": to, "range": DateRange(since: job.since, until: job.until).json])
+            }
             engine.sync(range: range)
             return (202, ["started": true, "range": (range ?? engine.activeRange).json])
         case ("POST", "/nas"):
@@ -214,8 +223,10 @@ extension ControlServer {
             if let f = (obj["format"] as? String).flatMap(OutputFormat.init(rawValue:)) { o.format = f }
             if let q = obj["quality"] as? Double { o.quality = q }
             if let raw = obj["from_raw"] as? Bool { o.fromRAW = raw }
+            if let d = obj["destination"] as? String, !d.isEmpty { o.destination = d }
+            if let e = obj["use_edits"] as? Bool { o.useEdits = e }
             Task { await library.export(rels: rels, options: o) }
-            return (202, ["started": true, "photos": rels.count, "folder": "Exports/\(o.folderName)"])
+            return (202, ["started": true, "photos": rels.count, "folder": o.destination ?? "Exports/\(o.folderName)"])
         case ("POST", "/library/estimate"):
             let rels = targets(obj)
             if obj["action"] as? String == "ai-curate" {
@@ -276,6 +287,13 @@ extension ControlServer {
             if rels.isEmpty { return (400, ["error": "No photos matched"]) }
             Task { await library.describe(rels: rels) }
             return (202, ["started": true, "photos": rels.count])
+        case ("POST", "/library/scenes"):
+            if library.busy { return busy }
+            if !ClaudeClient.isConfigured { return (400, ["error": "No Claude API key configured"]) }
+            Task { await library.nameScenes(folder: obj["folder"] as? String) }
+            return (202, ["started": true])
+        case ("GET", "/library/scenes"):
+            return (200, ["names": library.sceneNames])
         case ("POST", "/library/xmp"):
             if library.busy { return busy }
             Task { await library.writeXMP(folder: obj["folder"] as? String) }
@@ -297,19 +315,29 @@ extension ControlServer {
         let obj = ((try? JSONSerialization.jsonObject(with: r.body)) as? [String: Any]) ?? [:]
         switch (r.method, r.path) {
         case ("POST", "/ai/ui"):
-            if let t = obj["tab"] as? String, ["import", "library"].contains(t) {
-                SyncEngine.defaults.set(t, forKey: "uiTab")
+            // {"tab": "import" | "library"} or {"nav": "import" | "c:best" | "d:2026-12-12"}
+            if let t = (obj["nav"] as? String) ?? (obj["tab"] as? String) {
+                NotificationCenter.default.post(name: .r5Navigate, object: t)
                 NSApp.activate(ignoringOtherApps: true)
             }
-            var out: [String: Any] = ["tab": SyncEngine.defaults.string(forKey: "uiTab") ?? "import"]
-            if let path = obj["snapshot"] as? String,
-               let win = NSApp.windows.first(where: { $0.isVisible && $0.contentView != nil && $0.title == "R5 Sync" }),
-               let view = win.contentView?.superview ?? win.contentView,
-               let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
-                view.cacheDisplay(in: view.bounds, to: rep)
-                if let png = rep.representation(using: .png, properties: [:]) {
-                    try? png.write(to: URL(fileURLWithPath: path)); out["snapshot"] = path
+            var out: [String: Any] = ["nav": SyncEngine.defaults.string(forKey: "uiNav") ?? "import"]
+            if let rel = obj["open"] as? String { NotificationCenter.default.post(name: .r5OpenPhoto, object: rel) }
+            if obj["close"] as? Bool == true { NotificationCenter.default.post(name: .r5OpenPhoto, object: nil) }
+            if let path = obj["snapshot"] as? String {
+                // One PNG per visible window (main window first, then sheets/panels): path, path-1, path-2…
+                var saved: [String] = []
+                let wins = NSApp.windows.filter { $0.isVisible && $0.contentView != nil && $0.frame.width > 200 }
+                    .sorted { ($0.title == "R5 Sync" ? 0 : 1) < ($1.title == "R5 Sync" ? 0 : 1) }
+                for (i, win) in wins.enumerated() {
+                    guard let view = win.contentView?.superview ?? win.contentView,
+                          let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { continue }
+                    view.cacheDisplay(in: view.bounds, to: rep)
+                    let dest = i == 0 ? path : (path as NSString).deletingPathExtension + "-\(i).png"
+                    if let png = rep.representation(using: .png, properties: [:]) {
+                        try? png.write(to: URL(fileURLWithPath: dest)); saved.append(dest)
+                    }
                 }
+                out["snapshots"] = saved
             }
             return (200, out)
         case ("GET", "/ai"):
@@ -385,4 +413,9 @@ fileprivate struct HTTPRequest {
         path = comps?.path ?? "/"
         query = Dictionary((comps?.queryItems ?? []).map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { a, _ in a })
     }
+}
+
+extension Notification.Name {
+    /// Object: a library-relative path to open in the viewer, or nil to close it.
+    static let r5OpenPhoto = Notification.Name("r5OpenPhoto")
 }

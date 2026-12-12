@@ -6,6 +6,7 @@ struct R5SyncApp: App {
     @StateObject private var engine = SyncEngine()
     @StateObject private var library: LibraryEngine
     @StateObject private var assistant: LibraryAssistant
+    @StateObject private var nav = Navigator()
 
     init() {
         let lib = LibraryEngine(root: SyncEngine.savedDestination)
@@ -19,7 +20,8 @@ struct R5SyncApp: App {
                 .environmentObject(engine)
                 .environmentObject(library)
                 .environmentObject(assistant)
-                .frame(minWidth: 900, minHeight: 620)
+                .environmentObject(nav)
+                .frame(minWidth: 960, minHeight: 640)
                 .onAppear {
                     engine.start()
                     library.log = engine
@@ -31,32 +33,11 @@ struct R5SyncApp: App {
                 }
         }
         .windowResizability(.contentMinSize)
-        .defaultSize(width: 1280, height: 820)
+        .defaultSize(width: 1360, height: 880)
+        .commands { NavigationCommands(nav: nav) }
 
         Settings {
             AISettingsView().environmentObject(library)
-        }
-    }
-}
-
-struct MainView: View {
-    @EnvironmentObject var engine: SyncEngine
-    @EnvironmentObject var library: LibraryEngine
-    @AppStorage("uiTab", store: SyncEngine.defaults) private var tab = "import"
-
-    var body: some View {
-        TabView(selection: $tab) {
-            ContentView().padding(.top, 4)
-                .tabItem { Label("Import", systemImage: "camera") }.tag("import")
-            LibraryView()
-                .tabItem { Label("Library", systemImage: "photo.on.rectangle.angled") }.tag("library")
-        }
-        .overlay(alignment: .bottom) {
-            if let m = library.lastMessage, library.job == nil {
-                Text(m).font(.callout).padding(.horizontal, 12).padding(.vertical, 6)
-                    .background(.regularMaterial, in: Capsule()).padding(.bottom, 10)
-                    .transition(.opacity)
-            }
         }
     }
 }
@@ -70,22 +51,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }
 
-struct ContentView: View {
+struct ImportView: View {
     @EnvironmentObject var engine: SyncEngine
+    @EnvironmentObject var library: LibraryEngine
+    @EnvironmentObject var nav: Navigator
+    @State private var showLog = true
 
     private var totalNew: (Int, Int64) {
         engine.stats.values.reduce((0, 0)) { ($0.0 + $1.newFiles, $0.1 + $1.newBytes) }
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            sourcesSection
-            destinationSection
-            nasSection
-            syncSection
-            logSection
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                sourcesSection
+                syncSection
+                if let r = engine.lastResult, r.copied > 0, !engine.syncing { doneCard(r) }
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 18) {
+                        destinationSection
+                        Divider()
+                        nasSection
+                    }
+                    .padding(8)
+                }
+                DisclosureGroup(isExpanded: $showLog) { logSection.frame(height: 220).padding(.top, 6) } label: {
+                    Text("Activity").font(.headline)
+                }
+            }
+            .padding(24)
+            .frame(maxWidth: 860)
+            .frame(maxWidth: .infinity)
         }
-        .padding(20)
+        .navigationTitle("Import")
+        .navigationSubtitle(engine.sources.isEmpty ? "No camera or card" : engine.sources.map(\.displayName).joined(separator: ", "))
+    }
+
+    /// After a sync: jump straight to the new photos.
+    private func doneCard(_ r: SyncResult) -> some View {
+        let newest = library.catalog.folders.first?.name
+        return HStack(spacing: 12) {
+            Image(systemName: "checkmark.circle.fill").font(.title).foregroundStyle(.green)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Imported \(r.copied) file\(r.copied == 1 ? "" : "s")").font(.headline)
+                Text(r.failed > 0 ? "\(r.failed) failed — see Activity" : "Thumbnails and curation run automatically.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            Spacer()
+            if let newest {
+                Button("View photos") { nav.place = .shoot(newest) }.buttonStyle(.borderedProminent)
+                Button("Best of shoot") { nav.place = .shoot(newest); nav.scope = .best }
+            }
+        }
+        .padding(14)
+        .background(Color.green.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
     }
 
     // MARK: Sources
@@ -249,12 +268,14 @@ struct ContentView: View {
 
     private var logSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Activity").font(.headline)
             ScrollViewReader { proxy in
                 List(engine.log) { line in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(line.time, format: .dateTime.hour().minute().second())
+                        Text(Calendar.current.isDateInToday(line.time)
+                             ? line.time.formatted(.dateTime.hour().minute().second())
+                             : line.time.formatted(.dateTime.month(.abbreviated).day().hour().minute()))
                             .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                            .frame(minWidth: 92, alignment: .leading)
                         Text(line.text).font(.callout).foregroundStyle(color(line.level)).textSelection(.enabled)
                     }
                     .id(line.id)
@@ -263,6 +284,7 @@ struct ContentView: View {
                 .onChange(of: engine.log.count) {
                     if let last = engine.log.last { proxy.scrollTo(last.id, anchor: .bottom) }
                 }
+                .onAppear { if let last = engine.log.last { proxy.scrollTo(last.id, anchor: .bottom) } }
             }
         }
     }

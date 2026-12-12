@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import ImageIO
 import CoreGraphics
@@ -26,6 +27,18 @@ enum ThumbnailCache {
     static func build(root: URL, rel: String, force: Bool = false) throws {
         if !force && exists(root: root, rel: rel) { return }
         let src = root.appendingPathComponent(rel)
+        if Catalog.isVideo(rel) {
+            // Poster frame ~1 s in (or the first frame of a short clip).
+            let gen = AVAssetImageGenerator(asset: AVURLAsset(url: src))
+            gen.appliesPreferredTrackTransform = true
+            gen.maximumSize = CGSize(width: previewSize, height: previewSize)
+            let frame = (try? gen.copyCGImage(at: CMTime(seconds: 1, preferredTimescale: 600), actualTime: nil))
+                ?? (try? gen.copyCGImage(at: .zero, actualTime: nil))
+            guard let frame else { throw SyncError("No poster frame for \(rel)") }
+            try write(frame, to: previewURL(root: root, rel: rel), quality: 0.85)
+            try write(resize(frame, maxPixel: thumbSize), to: thumbURL(root: root, rel: rel), quality: 0.8)
+            return
+        }
         guard let source = CGImageSourceCreateWithURL(src as CFURL, nil) else { throw SyncError("Can't open \(rel)") }
         let opts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageIfAbsent: true,   // use the embedded preview when there is one

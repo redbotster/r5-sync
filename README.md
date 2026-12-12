@@ -27,6 +27,7 @@ a warm film look and export them at 2048 px"*.
 - [NAS backup](#nas-backup)
 - [Library: curate, edit, export](#library-curate-edit-export)
 - [AI features (Claude)](#ai-features-claude)
+- [MCP server](#mcp-server)
 - [Troubleshooting](#troubleshooting): read this if Image Capture gives you 0-byte files
 - [Project layout](#project-layout)
 - [FAQ](#faq)
@@ -53,7 +54,12 @@ a warm film look and export them at 2048 px"*.
 | 🧹 **Auto-curation (free, on-device)** | Hides blurry and unusable frames, groups bursts and similar shots into moments, and picks the best of each and the best of the shoot. Runs after every sync; nothing is deleted, and your own flags always win. |
 | ✨ **AI editing** | Claude looks at a photo and sets develop sliders; R5 Sync renders a **new copy** from the RAW. Style presets, "match this photo's look", batch consistency, and editable recipes. |
 | 💬 **Ask Claude** | Plain-English requests over your library: search, look, flag, edit, export, caption. |
-| 📤 **Exports** | Smaller copies (1080 / 2048 / 3840 px / full, JPEG or HEIC) in a nested `Exports/<size>px/` folder. |
+| 📤 **Exports and sharing** | Smaller copies (1080 / 2048 / 3840 px / full, JPEG or HEIC) in a nested `Exports/<size>px/` folder or any folder you choose, using each photo's edited version when it has one. Plus *Add to Photos album*, *Copy to NAS album*, and AirDrop / Messages / Mail. |
+| 🎬 **Scenes** | Each shoot is split into scenes (routines, sets, locations) from pauses and visual changes. Claude can name them ("Green dress solo", "Parasol group number") for ≈ $0.03 a shoot, and the grid gets jump-to headers. |
+| 🧠 **Learns your taste** | Once you've picked and hidden at least 8 photos each, curation trains a small model on your choices and blends it into the scores. |
+| 🎥 **Video** | Clips are imported, shown with poster frames, played inline, and can be trimmed losslessly into a new file. |
+| 🔍 **Zoom** | Pinch, ⌘/⌥-scroll or +/− to zoom, 0 to fit, 1 for 100 %, double-click to toggle, drag to pan. The full-resolution image loads as you zoom in. |
+| 🔌 **MCP server** | `r5sync mcp` exposes import, curation, editing and export as named tools for Claude Desktop, Claude Code and any other MCP client. |
 | 🏷️ **Lightroom-friendly** | Writes XMP sidecars with stars, rejects, color labels, captions and keywords. |
 
 ## How it works
@@ -106,8 +112,20 @@ permission carry over when you rebuild.
 2. R5 Sync shows each source with its file count and **how many are new**.
 3. Choose which photos to sync (*All*, *Last 48 hours*, …) and press **Sync**.
 
-The activity log at the bottom shows every retry and failure in plain language. The same lines are
-written to `~/Library/Logs/R5Sync.log`.
+The Activity panel shows every retry and failure in plain language. It's saved to
+`~/Library/Logs/R5Sync.log` and the last 500 lines are reloaded when the app starts, so the history
+survives restarts. The file is trimmed automatically once it passes 5 MB.
+
+**Getting around:**
+
+| | |
+|---|---|
+| Sidebar | Import · All Photos · Best of Set · Picks · Edited · Videos · Hidden · each shoot day |
+| ⌘1 – ⌘6 | Jump to Import, All Photos, Best, Picks, Edited, Hidden |
+| ⌘K | Command palette: places, shoots, actions and photo search in one box |
+| ⌘[ / ⌘] | Back / forward |
+| ⌘J | Ask Claude panel |
+| ⌘/ | Every keyboard shortcut |
 
 ## Command line
 
@@ -231,14 +249,19 @@ How the mirror behaves:
 
 ## Library: curate, edit, export
 
-Open the **Library** tab. Photos are grouped by shoot day; the sidebar filters to *Best of set*,
-*Picks*, *Hidden* or *AI edited*, and search covers file names, AI captions and keywords, on-device
-scene tags and curation notes.
+Pick a collection or a shoot day in the sidebar. Inside a shoot, the grid is split into scenes (the
+**Scenes** toolbar menu jumps between them), and the *All / Best / Picks / Edited / Hidden* switch
+narrows it. Search covers file names, AI captions and keywords, on-device scene tags and curation notes.
 
 | Key | Action |
 |---|---|
-| Double-click / Space | Open the viewer (← → to browse, filmstrip below) |
+| Arrow keys (⇧ to extend) | Move the selection in the grid |
+| Return / Space / double-click | Open the viewer |
+| ← → (in the viewer) | Previous / next photo |
+| Esc / Space (in the viewer) | Back to the grid |
+| + − 0 1 Z | Zoom in / out / fit / 100 % / toggle |
 | P / X / U | Pick / hide / back to automatic |
+| E | AI edit the current photo |
 | ⌘-click, ⇧-click | Multi-select (toolbar actions apply to the selection, or to everything shown) |
 
 **Curation, step by step** (all on your Mac and free; the thresholds are tuned for dim, high-ISO
@@ -275,9 +298,10 @@ Every paid action shows an estimate first.
 
 | Feature | What it does | Typical cost* |
 |---|---|---|
-| **AI edit** | Claude sees the photo (plus an optional reference photo) and returns a develop recipe: exposure, white balance, tone, color, clarity, noise reduction, vignette, straighten, crop. It's rendered from the RAW into a new copy. | ≈ $0.01–0.02 / photo |
+| **AI edit** | Claude sees the photo (plus an optional reference photo) and returns a develop recipe: exposure, white balance, tone, color, clarity, noise reduction, vignette, straighten, crop, plus **subject / background** adjustments (brighten the skater, darken or desaturate or soften the crowd) using an on-device subject mask. It's rendered from the RAW with lens correction into a new copy. | ≈ $0.02 / photo |
+| **Scene names** | Names each scene of a shoot from its best frame. | ≈ $0.03 / shoot |
 | **Style presets** | *Natural pro, Bright & airy, Moody, Warm film, B&W, Stage light, Social 4:5*, plus your own. A preset can carry a reference photo ("match this look"). | — |
-| **AI curation** | A second opinion on auto-hidden frames (it rescues intentional motion blur), ranking inside each burst by expression and timing, and choosing the best of the shoot. | ≈ $0.30 / 400 photos |
+| **AI curation** | A second opinion on auto-hidden frames (it rescues intentional motion blur), ranking inside each burst by expression and timing, and choosing the best of the shoot. | ≈ $1–2.50 / 400 photos |
 | **Captions & keywords** | A one-line caption and search keywords, also written to XMP. | ≈ $0.003 / photo |
 | **Ask Claude** | An assistant with tools over your library (`find_photos`, `view_photos`, `set_flag`, `edit_photos`, `refine_edit`, `export_photos`, `curate`, `describe_photos`, presets, XMP). Large batches ask for confirmation. | depends |
 | **Your style** | A note added to every request, e.g. *"youth figure skating; keep skin natural under colored stage light; never crop off skates"*. Prompts and the model (Opus 5.5 / Sonnet 5.5 / Haiku 5.5) are editable. | — |
@@ -289,6 +313,32 @@ Every AI edit is non-destructive and **re-editable**. Open it in the viewer, mov
 render another copy, or tell the assistant *"make 4P0A6014-ai1 a bit warmer"* (`refine_edit`). Before
 applying a recipe, the RAW render is calibrated to the camera's own colors, so edits start from what
 Claude (and you) actually saw.
+
+**Example: edit every pick and put them in one folder**
+
+```sh
+r5sync edit --filter picks --preset "Stage / concert light" --yes     # 66 photos ≈ $1.35
+r5sync export --filter picks --size full --to ~/Pictures/Nutcracker  # uses the edited versions
+```
+
+## MCP server
+
+`r5sync mcp` is a [Model Context Protocol](https://modelcontextprotocol.io) server over stdio.
+It's a thin layer over the app's HTTP API, so any MCP client can import, browse, curate, edit and
+export with named tools: `import_status`, `import_photos`, `import_progress`, `library_summary`,
+`find_photos`, `view_photos` (returns images), `set_flag`, `curate`, `export_photos`, `ai_edit`,
+`render_recipe` (free), `estimate_cost`, `describe_photos`, `list_presets`, `show_in_app`.
+
+```sh
+claude mcp add r5sync -- /usr/local/bin/r5sync mcp          # Claude Code
+```
+
+```json
+// Claude Desktop: ~/Library/Application Support/Claude/claude_desktop_config.json
+{ "mcpServers": { "r5sync": { "command": "/usr/local/bin/r5sync", "args": ["mcp"] } } }
+```
+
+You don't need it for agents that can run shell commands: the CLI and HTTP API do the same.
 
 ## Troubleshooting
 
@@ -344,9 +394,12 @@ Package.swift                SwiftPM package (no Xcode project needed)
 build.sh                     Build, wrap in .app, sign, install
 Sources/R5Sync/
   CLI.swift                  Entry point: GUI, or the r5sync CLI (talks to the app over HTTP)
-  App.swift                  SwiftUI app (Import + Library tabs, Settings)
-  UI/LibraryView.swift       Grid, sidebar, toolbar, thumbnail cells
-  UI/LibrarySheets.swift     Viewer, AI edit, export, assistant panel, AI settings
+  App.swift                  SwiftUI app, Import page, Settings
+  MCP.swift                  `r5sync mcp`: MCP server over stdio
+  UI/Navigation.swift        Sidebar, navigator (back/forward), Go menu, ⌘K palette, shortcuts
+  UI/LibraryView.swift       Grid with day/scene sections, toolbar, sharing, thumbnail cells
+  UI/LibrarySheets.swift     Viewer, AI edit, export, assistant panel, AI settings, video
+  UI/ZoomView.swift          Zoomable image (NSScrollView magnification) and zoom controls
   Library/Catalog.swift      Per-photo records (.r5sync/catalog.json), EXIF summary
   Library/Thumbnails.swift   Thumbnail/preview cache from embedded JPEGs
   Library/Curator.swift      Vision analysis, sharpness, grouping, verdicts

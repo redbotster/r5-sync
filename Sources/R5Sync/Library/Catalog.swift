@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 
 /// User flag (always wins over the automatic verdict).
@@ -60,6 +61,7 @@ struct PhotoRecord: Codable, Identifiable {
     var analysis: PhotoAnalysis?
     var score: Double?             // 0…100 combined quality score
     var groupID: Int?
+    var scene: Int?                // scene / routine number within the shoot (time gap + visual change)
     var auto: AutoVerdict?
     var ai: AIReview?
     var flag: UserFlag = .none
@@ -70,6 +72,7 @@ struct PhotoRecord: Codable, Identifiable {
 
     var id: String { rel }
     var name: String { (rel as NSString).lastPathComponent }
+    var isVideo: Bool { Catalog.isVideo(rel) }
     var folder: String { (rel as NSString).deletingLastPathComponent }
 
     var isHidden: Bool { flag == .hidden || (flag == .none && (auto?.hides ?? false)) }
@@ -80,7 +83,7 @@ struct PhotoRecord: Codable, Identifiable {
 }
 
 enum LibraryFilter: String, CaseIterable, Identifiable, Codable {
-    case all, best, picks, hidden, edited
+    case all, best, picks, hidden, edited, videos
     var id: String { rawValue }
     var title: String {
         switch self {
@@ -89,6 +92,7 @@ enum LibraryFilter: String, CaseIterable, Identifiable, Codable {
         case .picks: return "Picks"
         case .hidden: return "Hidden"
         case .edited: return "AI edited"
+        case .videos: return "Videos"
         }
     }
     func matches(_ r: PhotoRecord) -> Bool {
@@ -98,6 +102,7 @@ enum LibraryFilter: String, CaseIterable, Identifiable, Codable {
         case .picks: return r.isPick && !r.isHidden
         case .hidden: return r.isHidden
         case .edited: return !r.edits.isEmpty
+        case .videos: return r.isVideo
         }
     }
 }
@@ -111,6 +116,8 @@ final class Catalog {
 
     static let photoExtensions: Set<String> = ["cr3", "cr2", "dng", "jpg", "jpeg", "heic", "hif", "heif", "png", "tif", "tiff"]
     static let rawExtensions: Set<String> = ["cr3", "cr2", "dng"]
+    static let videoExtensions: Set<String> = ["mov", "mp4", "m4v"]
+    static func isVideo(_ rel: String) -> Bool { videoExtensions.contains((rel as NSString).pathExtension.lowercased()) }
     /// Folders inside a day folder that hold derived files, not originals.
     static let derivedFolders: Set<String> = ["Edits", "Exports"]
 
@@ -164,7 +171,7 @@ final class Catalog {
         let rootPath = root.standardizedFileURL.path
         for case let url as URL in e {
             if Self.derivedFolders.contains(url.lastPathComponent) { e.skipDescendants(); continue }
-            guard Self.photoExtensions.contains(url.pathExtension.lowercased()),
+            guard Self.photoExtensions.contains(url.pathExtension.lowercased()) || Self.videoExtensions.contains(url.pathExtension.lowercased()),
                   let v = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]), v.isRegularFile == true
             else { continue }
             let rel = String(url.standardizedFileURL.path.dropFirst(rootPath.count + 1))
@@ -172,7 +179,9 @@ final class Catalog {
             let size = Int64(v.fileSize ?? 0)
             if let existing = records[rel], existing.size == size { continue }
             var rec = PhotoRecord(rel: rel, size: size)
-            if let meta = ImageMeta.read(url) {
+            if Self.isVideo(rel) {
+                rec.captureDate = ImageMeta.videoDate(url)
+            } else if let meta = ImageMeta.read(url) {
                 rec.captureDate = meta.date
                 rec.camera = meta.camera
                 rec.lens = meta.lens
@@ -213,6 +222,13 @@ enum ImageMeta {
     private static let exifDate: DateFormatter = {
         let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyy:MM:dd HH:mm:ss"; return f
     }()
+
+    /// Creation date from the movie's metadata, else the file's date (R5 Sync sets it to the capture time).
+    static func videoDate(_ url: URL) -> Date? {
+        let asset = AVURLAsset(url: url)
+        if let d = asset.creationDate?.dateValue { return d }
+        return (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+    }
 
     static func read(_ url: URL) -> Info? {
         guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),

@@ -47,6 +47,10 @@ r5sync ask "…"                                 # in-app Claude assistant with 
   vignette (0…100), straighten (°), crop {x,y,width,height} normalized top-left.
 - `POST /ai/ui {"tab":"library","snapshot":"/tmp/x.png"}` saves a PNG of the window, to check the UI.
 - Library jobs run one at a time (409 if busy); poll `GET /library` until `job` is null.
+- `r5sync mcp` is an MCP stdio server (same tools as the API). `r5sync sync --to nas` copies straight to the NAS.
+- `POST /ai/ui {"nav":"import"|"c:best"|"d:2026-12-12"}` navigates; `{"open":PATH}` / `{"close":true}` drive the viewer.
+- `r5sync export --to DIR` exports anywhere and uses each photo's newest edit unless `--originals`.
+- `POST /library/scenes {"folder"}` names scenes with Claude (≈ $0.03); `GET /library/scenes` reads them.
 - Paid actions: the CLI refuses non-interactive spends over $0.50 without `--yes`.
 
 ## Gotchas

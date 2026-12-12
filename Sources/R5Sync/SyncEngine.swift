@@ -3,9 +3,9 @@ import ImageCaptureCore
 import AppKit
 
 struct LogLine: Identifiable {
-    enum Level { case info, ok, warn, error }
+    enum Level: String { case info, ok, warn, error }
     let id = UUID()
-    let time = Date()
+    var time = Date()
     let level: Level
     let text: String
 }
@@ -137,6 +137,29 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
         customSince = Calendar.current.startOfDay(for: Date().addingTimeInterval(-7 * 86400))
         customUntil = Date()
         super.init()
+        log = Self.loadHistory()
+    }
+
+    /// The activity log persists in ~/Library/Logs/R5Sync.log; the window shows the most recent 500 lines from it,
+    /// so history survives restarts. The file is trimmed to its last ~2 MB when it grows past 5 MB.
+    private static func loadHistory() -> [LogLine] {
+        guard var data = try? Data(contentsOf: logURL) else { return [] }
+        if data.count > 5_000_000 {
+            data = data.suffix(2_000_000)
+            if let nl = data.firstIndex(of: 10) { data = data[(nl + 1)...] }
+            try? Data(data).write(to: logURL)
+        }
+        let iso = ISO8601DateFormatter()
+        let lines = String(decoding: data.suffix(200_000), as: UTF8.self).split(separator: "\n").suffix(500)
+        return lines.compactMap { line in
+            // 2026-12-12T16:19:34Z [info] text
+            let parts = line.split(separator: " ", maxSplits: 2)
+            guard parts.count == 3, let t = iso.date(from: String(parts[0])) else { return nil }
+            let lv = LogLine.Level(rawValue: String(parts[1].dropFirst().dropLast())) ?? .info
+            var l = LogLine(level: lv, text: String(parts[2]))
+            l.time = t
+            return l
+        }
     }
 
     func start() {
@@ -146,6 +169,17 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
         startedAt = Date()
         browser.start()
         info("Looking for cameras and memory cards…")
+        if let job = pendingDirect {
+            Task { @MainActor in
+                await waitUntilSettled(timeout: 60)
+                guard !syncing, !sources.filter(\.isReady).isEmpty else {
+                    warn("A direct sync is unfinished; it resumes when the card or camera is connected and you run it again.")
+                    return
+                }
+                info("Resuming unfinished direct sync…")
+                await syncDirect(job)
+            }
+        }
 
         let ws = NSWorkspace.shared.notificationCenter
         for n in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
@@ -274,7 +308,7 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
 
     /// Where this file should land, or nil if we already have it.
     private func plan(_ f: RemoteFile) -> URL? {
-        var folder = destination
+        var folder = syncDest
         if organizeByDate {
             folder.appendPathComponent(f.date.map { Self.dayFormat.string(from: $0) } ?? "Undated")
         }
@@ -314,6 +348,58 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
 
     func sync(range: DateRange? = nil) {
         Task { _ = await syncNow(range: range) }
+    }
+
+    /// Where the running sync writes: the library, or a one-off folder (e.g. straight to the NAS).
+    private var destOverride: URL?
+    var syncDest: URL { destOverride ?? destination }
+
+    /// Free bytes on a volume. Network shares (AFP) report 0 for "important usage", so fall back.
+    nonisolated static func freeSpace(_ url: URL) -> Int64? {
+        let v = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey])
+        if let i = v?.volumeAvailableCapacityForImportantUsage, i > 0 { return i }
+        if let c = v?.volumeAvailableCapacity, c > 0 { return Int64(c) }
+        return nil
+    }
+
+    /// A direct sync (card/camera → some folder, bypassing the library) that should resume after a relaunch.
+    struct DirectSync: Codable { var toNAS: Bool; var path: String?; var since: Date?; var until: Date? }
+    var pendingDirect: DirectSync? {
+        get { Self.defaults.data(forKey: "pendingDirectSync").flatMap { try? JSONDecoder().decode(DirectSync.self, from: $0) } }
+        set { Self.defaults.set(newValue.flatMap { try? JSONEncoder().encode($0) }, forKey: "pendingDirectSync") }
+    }
+
+    /// Syncs straight into another folder (or the NAS) without storing anything in the local library.
+    /// Resumable: it's remembered until it completes, and picked up again when the app relaunches.
+    @discardableResult
+    func syncDirect(_ job: DirectSync) async -> SyncResult {
+        guard !syncing else { return SyncResult(error: "A sync is already running") }
+        let dest: URL
+        do {
+            if job.toNAS {
+                guard let t = nasTarget else { return SyncResult(error: "No NAS set up") }
+                dest = try await t.resolveFolder(allowUI: false)
+            } else if let p = job.path {
+                dest = URL(fileURLWithPath: (p as NSString).expandingTildeInPath)
+            } else { return SyncResult(error: "No destination") }
+        } catch {
+            err("Direct sync: can't reach the destination: \(error.localizedDescription)")
+            return SyncResult(error: error.localizedDescription)
+        }
+        pendingDirect = job
+        destOverride = dest
+        defer { destOverride = nil }
+        syncing = true
+        syncRunID += 1
+        cancelRequested = false
+        info("Direct sync → \(dest.path) (the local library is not touched)")
+        let r = await runSync(range: DateRange(since: job.since, until: job.until))
+        if r.error == nil && !cancelRequested && r.failed == 0 { pendingDirect = nil; ok("Direct sync finished.") }
+        else if cancelRequested { pendingDirect = nil }
+        lastResult = r
+        syncing = false
+        rescan()
+        return r
     }
 
     /// Runs a full sync and returns the result. Safe to call from the CLI.
@@ -440,18 +526,18 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
             return SyncResult(error: diagnosis ?? "No camera or memory card found")
         }
         let fm = FileManager.default
-        try? fm.createDirectory(at: destination, withIntermediateDirectories: true)
-        guard let lock = SyncLock(dir: destination) else {
+        try? fm.createDirectory(at: syncDest, withIntermediateDirectories: true)
+        guard let lock = SyncLock(dir: syncDest) else {
             err("Another R5 Sync (app or CLI) is already syncing to this folder.")
-            return SyncResult(error: "Another sync is already running for this destination")
+            return SyncResult(error: "Another sync is already running for this syncDest")
         }
         defer { lock.release() }
-        let staging = destination.appendingPathComponent(".r5sync-incoming", isDirectory: true)
+        let staging = syncDest.appendingPathComponent(".r5sync-incoming", isDirectory: true)
         do {
             try fm.createDirectory(at: staging, withIntermediateDirectories: true)
         } catch {
-            err("Can't write to \(destination.path): \(error.localizedDescription)")
-            return SyncResult(error: "Can't write to \(destination.path): \(error.localizedDescription)")
+            err("Can't write to \(syncDest.path): \(error.localizedDescription)")
+            return SyncResult(error: "Can't write to \(syncDest.path): \(error.localizedDescription)")
         }
         let activity = ProcessInfo.processInfo.beginActivity(
             options: [.userInitiated, .idleSystemSleepDisabled], reason: "Syncing photos")
@@ -471,14 +557,13 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
         progress = SyncProgress(total: items.count, bytesTotal: items.reduce(0) { $0 + $1.file.size })
         if !range.isAll { info("Date filter: \(range.label)") }
         // Never fill the disk: keep 5 GB headroom.
-        if let free = (try? destination.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
-            .volumeAvailableCapacityForImportantUsage, progress.bytesTotal > free - 5_000_000_000 {
-            let msg = "Not enough space: need \(fmtBytes(progress.bytesTotal)), only \(fmtBytes(free)) free on the destination disk. Narrow the date range or pick a bigger destination."
+        if let free = Self.freeSpace(syncDest), progress.bytesTotal > free - 5_000_000_000 {
+            let msg = "Not enough space: need \(fmtBytes(progress.bytesTotal)), only \(fmtBytes(free)) free on the syncDest disk. Narrow the date range or pick a bigger syncDest."
             err(msg)
             return SyncResult(error: msg)
         }
         if items.isEmpty { ok("Everything is already synced."); return SyncResult() }
-        info("Syncing \(items.count) file(s), \(fmtBytes(progress.bytesTotal)) → \(destination.path)")
+        info("Syncing \(items.count) file(s), \(fmtBytes(progress.bytesTotal)) → \(syncDest.path)")
 
         var failedNames: [String] = []
         var consecutiveFailures = 0
