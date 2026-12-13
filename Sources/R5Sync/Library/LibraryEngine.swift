@@ -59,6 +59,9 @@ final class LibraryEngine: ObservableObject {
     @Published var pendingBatch: PendingBatch?
     /// The looks from the last "Try 3 looks" request, for the photo they were made for.
     @Published var variants: (rel: String, looks: [LookVariant])?
+    private var memo: [String: Any] = [:]
+    private var memoKey: MemoKey?
+    private var nameFiles: [URL: [String: String]] = [:]
 
     // Settings (shared defaults with the sync engine)
     @Published var autoThumbnails: Bool { didSet { SyncEngine.defaults.set(autoThumbnails, forKey: "autoThumbnails") } }
@@ -91,7 +94,33 @@ final class LibraryEngine: ObservableObject {
         Task { await runRefresh() }
     }
 
-    func records(folder: String?, filter: LibraryFilter) -> [PhotoRecord] { catalog.sorted(folder: folder, filter: filter) }
+    func records(folder: String?, filter: LibraryFilter) -> [PhotoRecord] {
+        memoized("r|\(folder ?? "*")|\(filter.rawValue)") { catalog.sorted(folder: folder, filter: filter) }
+    }
+
+    // MARK: Memo (views ask for the same lists many times per redraw; recompute only when records change)
+    private struct MemoKey: Equatable { let revision: Int; let generation: Int; let catalog: ObjectIdentifier }
+    func memoized<T>(_ key: String, _ make: () -> T) -> T {
+        let k = MemoKey(revision: revision, generation: catalog.generation, catalog: ObjectIdentifier(catalog))
+        if memoKey != k { memo.removeAll(keepingCapacity: true); memoKey = k }
+        if let v = memo[key] as? T { return v }
+        let v = make(); memo[key] = v; return v
+    }
+
+    /// Small JSON name maps in .r5sync (scenes.json, shoots.json), cached in memory.
+    func readNames(_ file: String) -> [String: String] {
+        let url = catalog.metaDir.appendingPathComponent(file)
+        if let v = nameFiles[url] { return v }
+        let v = (try? Data(contentsOf: url)).flatMap { try? JSONDecoder().decode([String: String].self, from: $0) } ?? [:]
+        nameFiles[url] = v; return v
+    }
+    func writeNames(_ file: String, _ names: [String: String]) {
+        let url = catalog.metaDir.appendingPathComponent(file)
+        try? FileManager.default.createDirectory(at: catalog.metaDir, withIntermediateDirectories: true)
+        try? JSONEncoder().encode(names).write(to: url, options: .atomic)
+        nameFiles[url] = names
+        revision += 1
+    }
 
     func thumbURL(_ rel: String) -> URL { ThumbnailCache.thumbURL(root: root, rel: rel) }
     func previewURL(_ rel: String) -> URL { ThumbnailCache.previewURL(root: root, rel: rel) }
@@ -372,9 +401,8 @@ final class LibraryEngine: ObservableObject {
 
     /// Optional names for scenes, keyed "folder#scene" (stored in .r5sync/scenes.json).
     var sceneNames: [String: String] {
-        get { (try? Data(contentsOf: catalog.metaDir.appendingPathComponent("scenes.json")))
-                .flatMap { try? JSONDecoder().decode([String: String].self, from: $0) } ?? [:] }
-        set { try? JSONEncoder().encode(newValue).write(to: catalog.metaDir.appendingPathComponent("scenes.json")); revision += 1 }
+        get { readNames("scenes.json") }
+        set { writeNames("scenes.json", newValue) }
     }
 
     /// Claude names each scene from its best frame (one request per shoot, ≈ $0.05).
@@ -982,6 +1010,10 @@ final class LibraryEngine: ObservableObject {
 
     /// Text search over names, AI captions/keywords/notes, on-device tags, verdicts and dates.
     func search(_ query: String, folder: String? = nil, filter: LibraryFilter = .all) -> [PhotoRecord] {
+        memoized("s|\(folder ?? "*")|\(filter.rawValue)|\(query)") { searchUncached(query, folder: folder, filter: filter) }
+    }
+
+    private func searchUncached(_ query: String, folder: String?, filter: LibraryFilter) -> [PhotoRecord] {
         let terms = query.lowercased().split(separator: " ").map(String.init).filter { !$0.isEmpty }
         let pool = filter == .hidden ? records(folder: folder, filter: .hidden)
                                      : records(folder: folder, filter: filter) + (filter == .all ? records(folder: folder, filter: .hidden) : [])

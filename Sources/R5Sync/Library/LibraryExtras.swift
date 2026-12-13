@@ -42,7 +42,18 @@ extension LibraryEngine {
     // MARK: Shoots
 
     /// Day folders grouped into shoots: consecutive calendar days belong together (a weekend competition, a trip).
-    var shoots: [Shoot] {
+    var shoots: [Shoot] { memoized("shoots") { computeShoots() } }
+
+    /// Visible (not hidden) photos per day folder, for sidebar badges.
+    var visibleCounts: [String: Int] {
+        memoized("visibleCounts") {
+            var n: [String: Int] = [:]
+            for r in catalog.records.values where !r.isHidden { n[r.folder, default: 0] += 1 }
+            return n
+        }
+    }
+
+    private func computeShoots() -> [Shoot] {
         let inF = DateFormatter(); inF.dateFormat = "yyyy-MM-dd"; inF.locale = Locale(identifier: "en_US_POSIX")
         let folders = catalog.folders.sorted { $0.name < $1.name }
         let names = shootNames
@@ -65,12 +76,8 @@ extension LibraryEngine {
 
     /// Names keyed by the shoot's first day folder (.r5sync/shoots.json).
     var shootNames: [String: String] {
-        get { (try? Data(contentsOf: catalog.metaDir.appendingPathComponent("shoots.json")))
-                .flatMap { try? JSONDecoder().decode([String: String].self, from: $0) } ?? [:] }
-        set {
-            try? FileManager.default.createDirectory(at: catalog.metaDir, withIntermediateDirectories: true)
-            try? JSONEncoder().encode(newValue).write(to: catalog.metaDir.appendingPathComponent("shoots.json")); revision += 1
-        }
+        get { readNames("shoots.json") }
+        set { writeNames("shoots.json", newValue) }
     }
 
     func renameShoot(_ id: String, to name: String?) {

@@ -149,7 +149,7 @@ struct Sidebar: View {
 
     private func count(_ f: LibraryFilter) -> Int {
         _ = library.revision
-        return library.catalog.records.values.filter { f.matches($0) }.count
+        return library.memoized("count|\(f.rawValue)") { library.catalog.records.values.reduce(0) { $0 + (f.matches($1) ? 1 : 0) } }
     }
 
     var body: some View {
@@ -237,7 +237,7 @@ struct Sidebar: View {
                 if let subtitle { Text(subtitle).font(.caption2).foregroundStyle(.secondary) }
             }
         } icon: { Image(systemName: "calendar") }
-            .badge(library.catalog.records.values.filter { $0.folder == folder && !$0.isHidden }.count)
+            .badge(library.visibleCounts[folder] ?? 0)
             .tag(Navigator.Place.shoot(folder))
             .help(folder)
             .contextMenu { shootMenu(shoot) }

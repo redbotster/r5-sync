@@ -74,7 +74,11 @@ struct PhotoViewer: View {
             }
         }
         .task(id: current) {
-            try? ThumbnailCache.build(root: library.root, rel: current)
+            let root = library.root, rel = current
+            if !FileManager.default.fileExists(atPath: library.previewURL(rel).path) {
+                await Task.detached(priority: .userInitiated) { try? ThumbnailCache.build(root: root, rel: rel) }.value
+            }
+            prefetchNeighbours()
             // Open edited photos on their newest edit, so before/after is one key away.
             showing = library.catalog[current]?.edits.last(where: { !Catalog.isVideo($0) })
             recipe = showing.flatMap(loadRecipe)
@@ -86,6 +90,20 @@ struct PhotoViewer: View {
     private func tag(_ t: String) -> some View {
         Text(t).font(.caption.weight(.semibold)).foregroundStyle(.white)
             .padding(.horizontal, 8).padding(.vertical, 4).background(.black.opacity(0.6), in: Capsule()).padding(10)
+    }
+
+    /// Decodes the next two and previous one ahead of time, so arrow keys flip instantly.
+    private func prefetchNeighbours() {
+        let i = index
+        let near = [i + 1, i + 2, i - 1, i + 3].filter { rels.indices.contains($0) }.map { rels[$0] }.filter { !Catalog.isVideo($0) }
+        let root = library.root
+        let urls = near.map { library.previewURL($0) }
+        Task.detached(priority: .utility) {
+            for (rel, u) in zip(near, urls) where !FileManager.default.fileExists(atPath: u.path) {
+                try? ThumbnailCache.build(root: root, rel: rel)
+            }
+            PreviewCache.shared.prefetch(urls)
+        }
     }
 
     private func step(_ d: Int) {

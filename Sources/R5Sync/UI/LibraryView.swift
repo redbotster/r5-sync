@@ -7,25 +7,85 @@ import AppKit
 final class ImageCache {
     static let shared = ImageCache()
     private let cache = NSCache<NSString, NSImage>()
-    init() { cache.countLimit = 1500 }
+    private var inflight: [NSString: Task<NSImage?, Never>] = [:]
+    init() { cache.countLimit = 3000; cache.totalCostLimit = 600 << 20 }
+
+    func cached(_ url: URL, maxPixel: Int? = nil) -> NSImage? { cache.object(forKey: Self.key(url, maxPixel)) }
 
     func image(_ url: URL, maxPixel: Int? = nil) async -> NSImage? {
-        let key = "\(url.path)#\(maxPixel ?? 0)" as NSString
+        let key = Self.key(url, maxPixel)
         if let img = cache.object(forKey: key) { return img }
-        let cg: CGImage? = await Task.detached(priority: .userInitiated) { () -> CGImage? in
-            guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-            if let m = maxPixel {
-                return CGImageSourceCreateThumbnailAtIndex(src, 0, [
-                    kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
-                    kCGImageSourceThumbnailMaxPixelSize: m,
-                    kCGImageSourceCreateThumbnailWithTransform: true] as CFDictionary)
-            }
-            return CGImageSourceCreateImageAtIndex(src, 0, nil)
-        }.value
-        guard let cg else { return nil }
-        let img = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
-        cache.setObject(img, forKey: key)
+        if let t = inflight[key] { return await t.value }
+        let t = Task<NSImage?, Never> {
+            let cg = await Task.detached(priority: .userInitiated) { ImageDecode.decode(url, maxPixel: maxPixel) }.value
+            guard let cg else { return nil }
+            return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        }
+        inflight[key] = t
+        let img = await t.value
+        inflight[key] = nil
+        if let img, let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            cache.setObject(img, forKey: key, cost: cg.bytesPerRow * cg.height)
+        }
         return img
+    }
+
+    /// Warms the cache (e.g. the rows just past the visible ones).
+    func prefetch(_ urls: [URL], maxPixel: Int? = nil) {
+        for u in urls where cache.object(forKey: Self.key(u, maxPixel)) == nil {
+            Task(priority: .utility) { _ = await image(u, maxPixel: maxPixel) }
+        }
+    }
+
+    private static func key(_ url: URL, _ maxPixel: Int?) -> NSString { "\(url.path)#\(maxPixel ?? 0)" as NSString }
+}
+
+/// Decoding that finishes off the main thread (ImageIO otherwise decodes lazily, at first draw, on main).
+enum ImageDecode {
+    nonisolated static func decode(_ url: URL, maxPixel: Int?) -> CGImage? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
+        var o: [CFString: Any] = [kCGImageSourceCreateThumbnailWithTransform: true,
+                                  kCGImageSourceCreateThumbnailFromImageAlways: false,
+                                  kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+                                  kCGImageSourceShouldCacheImmediately: true]
+        if let m = maxPixel { o[kCGImageSourceThumbnailMaxPixelSize] = m }
+        else {
+            // Full size: the thumbnail API with a huge limit returns the image itself, decoded now.
+            o[kCGImageSourceThumbnailMaxPixelSize] = 20000
+        }
+        return CGImageSourceCreateThumbnailAtIndex(src, 0, o as CFDictionary)
+    }
+}
+
+/// Fit-size viewer previews, shared by the viewer, compare view and neighbour prefetching (thread-safe).
+final class PreviewCache: @unchecked Sendable {
+    static let shared = PreviewCache()
+    private let cache = NSCache<NSURL, CGImage>()
+    private let queue = OperationQueue()
+    private let lock = NSLock()
+    private var pending: Set<URL> = []
+    static let maxPixel = 2400
+    init() { cache.totalCostLimit = 900 << 20; queue.maxConcurrentOperationCount = 2; queue.qualityOfService = .userInitiated }
+
+    func get(_ url: URL) -> CGImage? { cache.object(forKey: url as NSURL) }
+
+    /// Decodes now (call off the main thread), caching the result.
+    func load(_ url: URL) -> CGImage? {
+        if let c = get(url) { return c }
+        guard let cg = ImageDecode.decode(url, maxPixel: Self.maxPixel) else { return nil }
+        cache.setObject(cg, forKey: url as NSURL, cost: cg.bytesPerRow * cg.height)
+        return cg
+    }
+
+    func prefetch(_ urls: [URL]) {
+        for u in urls where get(u) == nil {
+            lock.lock(); let fresh = pending.insert(u).inserted; lock.unlock()
+            guard fresh else { continue }
+            queue.addOperation { [self] in
+                _ = load(u)
+                lock.lock(); pending.remove(u); lock.unlock()
+            }
+        }
     }
 }
 
@@ -36,14 +96,19 @@ struct AsyncImageView: View {
     @State private var image: NSImage?
 
     var body: some View {
+        let shown = image ?? ImageCache.shared.cached(url, maxPixel: maxPixel)
         ZStack {
-            if let image {
+            if let image = shown {
                 Image(nsImage: image).resizable().aspectRatio(contentMode: contentMode)
             } else {
                 Rectangle().fill(.quaternary)
             }
         }
-        .task(id: url.path) { image = await ImageCache.shared.image(url, maxPixel: maxPixel) }
+        .task(id: url.path) {
+            if let c = ImageCache.shared.cached(url, maxPixel: maxPixel) { image = c; return }
+            image = nil
+            image = await ImageCache.shared.image(url, maxPixel: maxPixel)
+        }
     }
 }
 
@@ -76,6 +141,11 @@ struct LibraryView: View {
 
     private var allItems: [PhotoRecord] {
         _ = library.revision
+        let key = "grid|\(nav.folder ?? "*")|\(nav.filter.rawValue)|\(nav.query)|\(library.personMatches?.rels.count ?? -1)|\(library.personMatches?.rels.first ?? "")"
+        return library.memoized(key) { computeAllItems() }
+    }
+
+    private func computeAllItems() -> [PhotoRecord] {
         if let m = library.personMatches {
             let by = Dictionary(library.records(folder: nil, filter: .all).map { ($0.rel, $0) }, uniquingKeysWith: { a, _ in a })
             return m.rels.compactMap { by[$0] }
@@ -87,9 +157,14 @@ struct LibraryView: View {
     private static func stackKey(_ r: PhotoRecord) -> String? { r.groupID.map { "\(r.folder)#\($0)" } }
 
     /// Burst / similar-shot groups present in the list, with their sizes.
-    private var stackSizes: [String: Int] {
+    private var stackSizeMap: [String: Int] {
+        let all = allItems
+        return library.memoized("stacks|\(nav.folder ?? "*")|\(nav.filter.rawValue)|\(nav.query)|\(all.count)") { stackSizes(all) }
+    }
+
+    private func stackSizes(_ all: [PhotoRecord]) -> [String: Int] {
         var n: [String: Int] = [:]
-        for r in allItems { if let k = Self.stackKey(r) { n[k, default: 0] += 1 } }
+        for r in all { if let k = Self.stackKey(r) { n[k, default: 0] += 1 } }
         return n
     }
 
@@ -97,6 +172,11 @@ struct LibraryView: View {
     private var items: [PhotoRecord] {
         let all = allItems
         guard stackBursts else { return all }
+        let key = "stacked|\(nav.folder ?? "*")|\(nav.filter.rawValue)|\(nav.query)|\(all.count)|\(expanded.sorted().joined(separator: ","))"
+        return library.memoized(key) { stacked(all) }
+    }
+
+    private func stacked(_ all: [PhotoRecord]) -> [PhotoRecord] {
         var bestOf: [String: PhotoRecord] = [:]
         for r in all {
             guard let k = Self.stackKey(r), !expanded.contains(k) else { continue }
@@ -387,6 +467,9 @@ struct LibraryView: View {
     private func grid(_ list: [PhotoRecord]) -> some View {
         let sections = sectionsFor(list)
         let multiDay = sections.count > 1
+        let sizes = stackBursts ? stackSizeMap : [:]
+        let flat = list.map(\.rel)
+        let position = Dictionary(flat.enumerated().map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
         return ScrollViewReader { proxy in
             ScrollView {
                 if list.isEmpty { emptyState.padding(.top, 80) }
@@ -398,13 +481,14 @@ struct LibraryView: View {
                             ForEach(recs) { r in
                                 let k = Self.stackKey(r)
                                 ThumbCell(record: r, selected: nav.selection.contains(r.rel), size: thumbSize, fill: thumbFill,
-                                          stack: stackBursts ? k.flatMap { stackSizes[$0] }.flatMap { $0 > 1 ? $0 : nil } : nil,
+                                          stack: k.flatMap { sizes[$0] }.flatMap { $0 > 1 ? $0 : nil },
                                           stackOpen: k.map(expanded.contains) ?? false,
                                           onStack: { toggleStack(r) })
                                     .id(r.rel)
                                     .onTapGesture(count: 2) { nav.open(r.rel) }
                                     .onTapGesture { click(r.rel, in: list) }
                                     .contextMenu { contextMenu(r) }
+                                    .onAppear { prefetchAround(position[r.rel], in: flat) }
                             }
                         } header: {
                             if multiDay {
@@ -487,6 +571,15 @@ struct LibraryView: View {
         }
     }
 
+    private static let timeFormatter: DateFormatter = { let f = DateFormatter(); f.timeStyle = .short; return f }()
+
+    /// Thumbnails a couple of rows past what's on screen, so scrolling never shows grey squares.
+    private func prefetchAround(_ i: Int?, in flat: [String]) {
+        guard let i, i % 8 == 0 else { return }
+        let ahead = (i + 1)..<min(flat.count, i + 1 + max(24, columns() * 4))
+        ImageCache.shared.prefetch(ahead.map { library.thumbURL(flat[$0]) })
+    }
+
     struct GridSection { let key: String; let title: String; let subtitle: String?; let items: [PhotoRecord] }
 
     /// Days when browsing across shoots; scenes (routines/sets) inside a shoot.
@@ -496,7 +589,7 @@ struct LibraryView: View {
                 .map { GridSection(key: $0.key, title: Sidebar.dayTitle($0.key), subtitle: nil, items: $0.value) }
         }
         let names = library.sceneNames
-        let tf = DateFormatter(); tf.timeStyle = .short
+        let tf = Self.timeFormatter
         return Dictionary(grouping: list, by: { $0.scene ?? 0 }).sorted { $0.key < $1.key }.map { sc, items in
             let key = "\(nav.folder ?? "")#\(sc)"
             let time = items.compactMap(\.captureDate).min().map { tf.string(from: $0) }
@@ -568,7 +661,7 @@ struct LibraryView: View {
         if targets.count == 1 && !r.isVideo {
             Button("Photos of This Person") { Task { _ = await library.findPerson(in: r.rel) } }
         }
-        if let k = Self.stackKey(r), (stackSizes[k] ?? 0) > 1 {
+        if let k = Self.stackKey(r), (stackSizeMap[k] ?? 0) > 1 {
             Button(expanded.contains(k) || !stackBursts ? "Collapse burst (S)" : "Expand burst (S)") {
                 if !stackBursts { stackBursts = true; expanded = [] } else { toggleStack(r) }
             }

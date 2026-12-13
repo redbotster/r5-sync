@@ -113,7 +113,9 @@ enum LibraryFilter: String, CaseIterable, Identifiable, Codable {
 final class Catalog {
     let root: URL
     private(set) var records: [String: PhotoRecord] = [:]
-    private var dirty = false
+    private var dirty = false { didSet { if dirty { generation &+= 1 } } }
+    /// Bumps on every change to the records, so callers can cache derived lists safely.
+    private(set) var generation = 0
 
     static let photoExtensions: Set<String> = ["cr3", "cr2", "dng", "jpg", "jpeg", "heic", "hif", "heif", "png", "tif", "tiff"]
     static let rawExtensions: Set<String> = ["cr3", "cr2", "dng"]
@@ -153,23 +155,32 @@ final class Catalog {
     }
 
     func load() {
+        Self.flush()
         guard let data = try? Data(contentsOf: fileURL) else { return }
         let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
         if let list = try? dec.decode([PhotoRecord].self, from: data) {
             records = Dictionary(list.map { ($0.rel, $0) }, uniquingKeysWith: { a, _ in a })
+            generation &+= 1
         }
     }
 
+    /// Writes happen in the background, in order, so flagging photos never waits on the disk (or the NAS).
+    private static let writer = DispatchQueue(label: "local.r5sync.catalog-writer", qos: .utility)
+
     func save() {
         guard dirty else { return }
-        try? FileManager.default.createDirectory(at: metaDir, withIntermediateDirectories: true)
-        let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601; enc.outputFormatting = [.sortedKeys]
-        let list = records.values.sorted { $0.rel < $1.rel }
-        if let data = try? enc.encode(list) {
-            try? data.write(to: fileURL, options: .atomic)
-            dirty = false
+        dirty = false
+        let snapshot = records, dir = metaDir, url = fileURL
+        Self.writer.async {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601; enc.outputFormatting = [.sortedKeys]
+            let list = snapshot.values.sorted { $0.rel < $1.rel }
+            if let data = try? enc.encode(list) { try? data.write(to: url, options: .atomic) }
         }
     }
+
+    /// Waits for pending catalog writes (on quit, and before anything reads catalog.json from disk).
+    static func flush() { writer.sync {} }
 
     func url(for rel: String) -> URL { root.appendingPathComponent(rel) }
 

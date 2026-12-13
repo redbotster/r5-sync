@@ -151,10 +151,18 @@ final class ZoomScrollView: NSScrollView {
     func load(preview: URL, full: URL) {
         previewURL = preview; fullURL = full; loadedFull = false; userZoomed = false; loadedAt = Date(); sized = false
         let token = UUID(); loadToken = token
-        imageView.image = nil
+        // Prefetched by the viewer: show it this frame, no flash of black.
+        if let cached = PreviewCache.shared.get(preview) {
+            imageView.image = NSImage(cgImage: cached, size: .zero)
+            pixelSize = CGSize(width: cached.width, height: cached.height); sized = true
+            imageView.frame = NSRect(origin: .zero, size: docSize)
+            fitToWindow(animated: false)
+        } else {
+            imageView.image = nil
+        }
         Task.detached(priority: .userInitiated) {
             let dims = Self.pixelDimensions(full) ?? Self.pixelDimensions(preview)
-            let cg = Self.decode(preview, maxPixel: 2400)
+            let cg = PreviewCache.shared.load(preview)
             await MainActor.run {
                 guard self.loadToken == token else { return }
                 if let cg { self.imageView.image = NSImage(cgImage: cg, size: .zero) }
@@ -272,13 +280,7 @@ final class ZoomScrollView: NSScrollView {
     }
 
     /// Decodes with orientation applied. For RAW this returns the full-size embedded JPEG (no RAW decode).
-    nonisolated static func decode(_ url: URL, maxPixel: Int?) -> CGImage? {
-        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-        var o: [CFString: Any] = [kCGImageSourceCreateThumbnailWithTransform: true,
-                                  kCGImageSourceCreateThumbnailFromImageIfAbsent: true]
-        o[kCGImageSourceThumbnailMaxPixelSize] = maxPixel ?? 20000
-        return CGImageSourceCreateThumbnailAtIndex(src, 0, o as CFDictionary)
-    }
+    nonisolated static func decode(_ url: URL, maxPixel: Int?) -> CGImage? { ImageDecode.decode(url, maxPixel: maxPixel) }
 }
 
 /// Zoom buttons for the viewer's corner.

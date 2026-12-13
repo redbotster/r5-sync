@@ -58,6 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.regular)   // needed when launched as a bare SwiftPM binary
         NSApp.activate(ignoringOtherApps: true)
     }
+    func applicationWillTerminate(_ notification: Notification) { Catalog.flush() }
     /// With the menu-bar icon on, closing the window keeps R5 Sync running (auto-sync, the API, backups).
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         !(SyncEngine.defaults.object(forKey: "menuBar") as? Bool ?? true)

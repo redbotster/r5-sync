@@ -147,3 +147,19 @@ import CoreImage
         #expect(html.contains("photos/4P0A1.jpg"))
     }
 }
+
+@Suite struct SpeedTests {
+    @Test func backgroundSaveReachesDiskAndGenerationBumps() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("r5speed-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("2026-12-12"), withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let c = Catalog(root: root)
+        let g0 = c.generation
+        c["2026-12-12/A.CR3"] = PhotoRecord(rel: "2026-12-12/A.CR3", size: 10)
+        #expect(c.generation > g0)
+        c.update("2026-12-12/A.CR3") { $0.flag = .pick }
+        c.save()
+        let reread = Catalog(root: root)          // load() waits for pending writes
+        #expect(reread["2026-12-12/A.CR3"]?.flag == .pick)
+    }
+}
