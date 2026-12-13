@@ -68,6 +68,7 @@ struct CLI {
       r5sync flag     pick|hidden|clear PATH...  Set or clear a flag
       r5sync rate     0-5 PATH...                Your star rating (0 clears); written to XMP
       r5sync paste    --from EDIT [--geometry] TARGETS  Apply an edit's settings to other photos (free)
+      r5sync gphotos  --setup --client-id ID --client-secret -   |  --sign-in [--no-open]  |  --redirect URL  |  --status
       r5sync gphotos  --album NAME TARGETS       Upload to a Google Photos album (edits when they exist)
       r5sync person   PATH [--name NAME]         Photos of the same person (face match on this Mac)
       r5sync export   [--size 2048|full] [--format jpeg|heic] [--raw] [--to DIR] [--originals]
@@ -347,7 +348,7 @@ struct CLI {
     /// Positional args after the command, skipping flags and their values.
     private var positional: [String] {
         let valued: Set<String> = ["--folder", "--filter", "--limit", "--size", "--format", "--prompt", "--preset", "--like",
-                                   "--key", "--model", "--house-style", "--small-model", "--limit", "--from", "--album", "--name", "--card", "--confirm", "--rename", "--to", "--hint", "--adopt", "--save-as", "--title", "--backup-add", "--backup-remove", "--verify-checksums", "--notifications", "--add", "--delete", "--timeout", "-n", "--to", "--since", "--until", "--range", "--dest", "--nas-url", "--nas-subpath", "--nas", "--auto-sync", "--strength", "--token", "--cloud-model"]
+                                   "--key", "--model", "--house-style", "--small-model", "--limit", "--from", "--album", "--name", "--card", "--confirm", "--rename", "--to", "--hint", "--adopt", "--save-as", "--title", "--backup-add", "--backup-remove", "--verify-checksums", "--notifications", "--add", "--delete", "--timeout", "-n", "--to", "--since", "--until", "--range", "--dest", "--nas-url", "--nas-subpath", "--nas", "--auto-sync", "--strength", "--token", "--cloud-model", "--client-id", "--client-secret", "--redirect"]
         var out: [String] = []; var i = 1
         while i < args.count {
             if valued.contains(args[i]) { i += 2; continue }
@@ -531,6 +532,28 @@ struct CLI {
             exit(0)
 
         case "gphotos":
+            if args.contains("--setup") || args.contains("--sign-in") || args.contains("--status") || value("--redirect") != nil || args.contains("--sign-out") {
+                var b: [String: Any] = [:]
+                if let id = value("--client-id") { b["client_id"] = id }
+                if let s = value("--client-secret") { b["client_secret"] = s == "-" ? (readLine() ?? "") : s }
+                if args.contains("--sign-out") { b["sign_out"] = true }
+                if !b.isEmpty { _ = post("/google", b) }
+                if let r = value("--redirect") {
+                    let o = post("/google", ["redirect_url": r]); print((o["signed_in"] as? Bool ?? false) ? "Signed in to Google Photos." : "\(o["status"] ?? "Not signed in")")
+                    exit(0)
+                }
+                if args.contains("--sign-in") {
+                    let o = post("/google", ["sign_in": true, "open": !args.contains("--no-open")])
+                    if json { emit(o); exit(0) }
+                    print("Sign in here (this Mac's browser was opened unless --no-open):\n\(o["sign_in_url"] ?? "")\n")
+                    print("On another device: after approving, copy the address of the page that fails to load (http://127.0.0.1:…)")
+                    print("and run: r5sync gphotos --redirect 'THAT_ADDRESS'")
+                    exit(0)
+                }
+                let s = get("/google") ?? [:]
+                if json { emit(s) } else { print("Client: \((s["configured"] as? Bool ?? false) ? "set" : "not set") · Signed in: \((s["signed_in"] as? Bool ?? false) ? "yes" : "no") \(s["status"] ?? "")") }
+                exit(0)
+            }
             var b = targetBody(paths: paths)
             b["album"] = value("--album") ?? "R5 Sync"
             if b["paths"] == nil && b["folder"] == nil && b["filter"] == nil { fail("Say which photos: PATH..., --folder or --filter (e.g. --filter picks)", code: 64) }

@@ -43,8 +43,23 @@ final class GooglePhotos: ObservableObject {
 
     private var listener: NWListener?
 
+    /// A sign-in in progress: the consent URL, and what's needed to finish it from a pasted redirect URL.
+    private(set) var pendingURL: URL?
+    private var pending: (verifier: String, redirect: String, state: String)?
+
     func signIn() async throws {
+        let url = try await beginSignIn()
+        NSWorkspace.shared.open(url)
+        try await waitForSignIn()
+    }
+
+    private var loopbackTask: Task<String, Error>?
+
+    /// Starts a sign-in and returns Google's consent URL (open it on this Mac, or anywhere and paste the
+    /// final 127.0.0.1 address back with `complete(redirectURL:)`).
+    func beginSignIn() async throws -> URL {
         guard isConfigured else { throw SyncError("Add a Google OAuth client ID in Settings first") }
+        listener?.cancel(); listener = nil
         let verifier = Self.randomURLSafe(64)
         let challenge = Data(SHA256.hash(data: Data(verifier.utf8))).base64URL
         let state = Self.randomURLSafe(16)
@@ -59,13 +74,49 @@ final class GooglePhotos: ObservableObject {
             .init(name: "state", value: state),
         ]
         status = "Waiting for you to sign in in your browser…"
-        NSWorkspace.shared.open(c.url!)
-        let code = try await codeTask.value
-        let tok = try await tokenRequest([
+        pending = (verifier, redirect, state)
+        pendingURL = c.url!
+        loopbackTask = codeTask
+        Task { [weak self] in   // finishes by itself when the browser on this Mac reaches the loopback
+            if let code = try? await codeTask.value, let self, self.pending?.state == state { try? await self.exchange(code: code) }
+        }
+        return c.url!
+    }
+
+    /// Waits until the sign-in started by `beginSignIn` is finished (either way).
+    func waitForSignIn(timeout: TimeInterval = 300) async throws {
+        let end = Date().addingTimeInterval(timeout)
+        while Date() < end {
+            if pending == nil { if signedIn { return } else { throw SyncError(status.isEmpty ? "Sign-in failed" : status) } }
+            try await Task.sleep(nanoseconds: 300_000_000)
+        }
+        throw SyncError("Timed out waiting for Google sign-in")
+    }
+
+    /// Finish a sign-in from the address the browser ended on (http://127.0.0.1:PORT/?state=…&code=…),
+    /// for when consent happened on another device.
+    func complete(redirectURL: String) async throws {
+        guard let p = pending else { throw SyncError("No Google sign-in in progress: start one first") }
+        let items = URLComponents(string: redirectURL.trimmingCharacters(in: .whitespacesAndNewlines))?.queryItems ?? []
+        if let e = items.first(where: { $0.name == "error" })?.value { pending = nil; status = "Sign-in failed: \(e)"; throw SyncError(status) }
+        guard let code = items.first(where: { $0.name == "code" })?.value else { throw SyncError("That address has no ?code=…") }
+        guard items.first(where: { $0.name == "state" })?.value == p.state else { throw SyncError("That address is from a different sign-in attempt") }
+        try await exchange(code: code)
+    }
+
+    private func exchange(code: String) async throws {
+        guard let p = pending else { return }
+        pending = nil; pendingURL = nil
+        listener?.cancel(); listener = nil
+        let verifier = p.verifier, redirect = p.redirect
+        let tok: [String: Any]
+        do {
+            tok = try await tokenRequest([
             "client_id": clientID, "client_secret": clientSecret, "code": code, "code_verifier": verifier,
             "grant_type": "authorization_code", "redirect_uri": redirect,
         ])
-        guard let refresh = tok["refresh_token"] as? String else { throw SyncError("Google didn't return a refresh token") }
+        } catch { status = "Sign-in failed: \(error.localizedDescription)"; throw error }
+        guard let refresh = tok["refresh_token"] as? String else { status = "Google didn't return a refresh token"; throw SyncError(status) }
         _ = Keychain.write(refresh)
         accessToken = tok["access_token"] as? String
         accessExpiry = Date().addingTimeInterval((tok["expires_in"] as? Double ?? 3600) - 60)

@@ -311,9 +311,22 @@ shoot of RAWs is 20–40 GB, while its edits and exports are a few hundred MB.
 **Google Photos.** Google requires each app to bring its own OAuth client, which takes about 5 minutes:
 1. At [console.cloud.google.com](https://console.cloud.google.com), create a project and enable the
    **Photos Library API**.
-2. Set up the *OAuth consent screen* (External, add yourself as a test user).
-3. *Credentials → Create credentials → OAuth client ID → Desktop app*.
+2. Set up the *OAuth consent screen* (Google Auth Platform → Branding / Audience): External, add yourself as
+   a test user. Then click **Publish app**. While an app is in *Testing*, Google expires its sign-in after
+   7 days. A published but unverified personal app keeps working; you just click past "Google hasn't
+   verified this app" once.
+3. *Clients → Create client → Desktop app*.
 4. In R5 Sync: **Settings (⌘,) → Sharing**, paste the client ID and secret, then **Sign in with Google**.
+
+From a terminal or over SSH, step 4 is:
+
+```sh
+r5sync gphotos --setup --client-id ID.apps.googleusercontent.com --client-secret -   # paste the secret
+r5sync gphotos --sign-in            # opens the consent page on the Mac and prints the link
+# Approving on another device (phone)? Its last page, http://127.0.0.1:…, won't load. Copy that address:
+r5sync gphotos --redirect 'http://127.0.0.1:PORT/?state=…&code=…'
+r5sync gphotos --status
+```
 
 Then choose **Share → Upload to Google Photos album…** in the library, or run
 `r5sync gphotos --album NAME --filter picks`. The app can only add photos and manage the albums it

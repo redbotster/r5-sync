@@ -108,4 +108,6 @@ r5sync models [--download|--remove] [--token -] [--cloud-model owner/name]
 - On this Mac ≈ 2 min/45 MP photo (best) on the 2019 Intel MacBook; runs as a library job (poll `GET /library`).
 - Models (Core ML) come from the GitHub release `models-v1`; rebuild with `tools/convert_models.py`.
 - Enhance edits have no re-renderable recipe (the restoration isn't a slider); the viewer hides the slider panel for them.
+- Google Photos setup: `GET /google`, `POST /google {"client_id","client_secret"} | {"sign_in":true,"open":false}` (returns
+  sign_in_url) `| {"redirect_url":"http://127.0.0.1:…?code=…"}` (finish a consent done on another device) `| {"sign_out":true}`.
 - `POST /ai/ui {"sheet":"enhance"|"edit"|"none"}` opens or closes the viewer's sheets (for screenshots).

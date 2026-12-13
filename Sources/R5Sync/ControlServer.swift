@@ -231,7 +231,7 @@ final class ControlServer {
             }
             return (200, engine.statusJSON())
         default:
-            if r.path.hasPrefix("/library") { return libraryRoute(r) }
+            if r.path.hasPrefix("/library") || r.path == "/google" || r.path == "/config/enhance" { return libraryRoute(r) }
             if r.path.hasPrefix("/ai") || r.path.hasPrefix("/assistant") { return aiRoute(r) }
             return (404, ["error": "Unknown endpoint \(r.method) \(r.path)"])
         }
@@ -411,6 +411,33 @@ extension ControlServer {
         case ("GET", "/library/level"):
             guard let p = r.query["path"] else { return (400, ["error": "path required"]) }
             return (200, ["straighten": Develop.levelAngle(library.previewURL(p)).map { $0 as Any } ?? NSNull()])
+        case ("GET", "/google"):
+            let g = GooglePhotos.shared
+            return (200, ["configured": g.isConfigured, "signed_in": g.signedIn, "status": g.status,
+                          "client_id": g.clientID.isEmpty ? NSNull() : g.clientID as Any,
+                          "sign_in_url": g.pendingURL?.absoluteString as Any? ?? NSNull()])
+        case ("POST", "/google"):
+            // {"client_id","client_secret"} · {"sign_in":true, "open":bool} → consent URL · {"redirect_url"} finishes it · {"sign_out":true}
+            let g = GooglePhotos.shared
+            if let id = obj["client_id"] as? String { g.clientID = id }
+            if let s = obj["client_secret"] as? String { g.clientSecret = s }
+            if obj["sign_out"] as? Bool == true { g.signOut() }
+            if let u = obj["redirect_url"] as? String {
+                return (200, DeferredReply {
+                    do { try await g.complete(redirectURL: u) } catch { return (400, ["error": error.localizedDescription]) }
+                    return (200, ["signed_in": g.signedIn, "status": g.status])
+                })
+            }
+            if obj["sign_in"] as? Bool == true {
+                let open = obj["open"] as? Bool ?? true
+                return (200, DeferredReply { do {
+                    let url = try await g.beginSignIn()
+                    if open { NSWorkspace.shared.open(url) }
+                    return (200, ["sign_in_url": url.absoluteString,
+                                  "next": "Approve in the browser. On another device, the last page (http://127.0.0.1:…) won't load: copy its address and POST it as redirect_url."])
+                } catch { return (400, ["error": error.localizedDescription]) } })
+            }
+            return (200, ["configured": g.isConfigured, "signed_in": g.signedIn, "status": g.status])
         case ("POST", "/library/google-photos"):
             if library.busy { return busy }
             guard GooglePhotos.shared.signedIn else { return (400, ["error": "Not signed in to Google Photos (Settings → Sharing)"]) }
