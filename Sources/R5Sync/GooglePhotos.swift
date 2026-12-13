@@ -34,6 +34,12 @@ final class GooglePhotos: ObservableObject {
     var isConfigured: Bool { !clientID.isEmpty }
 
     /// Album IDs this app created, by title (Google won't let the app list other albums).
+    /// Album web addresses (photos.google.com/lr/album/…), by title. Open one and tap Share to get a link:
+    /// since March 2025 Google no longer lets apps share albums themselves.
+    var albumURLs: [String: String] {
+        get { (SyncEngine.defaults.dictionary(forKey: "googleAlbumURLs") as? [String: String]) ?? [:] }
+        set { SyncEngine.defaults.set(newValue, forKey: "googleAlbumURLs") }
+    }
     private var albumIDs: [String: String] {
         get { (SyncEngine.defaults.dictionary(forKey: "googleAlbums") as? [String: String]) ?? [:] }
         set { SyncEngine.defaults.set(newValue, forKey: "googleAlbums") }
@@ -214,6 +220,7 @@ final class GooglePhotos: ObservableObject {
         let o = try await api("albums", json: ["album": ["title": title]])
         guard let id = o["id"] as? String else { throw SyncError("Google Photos didn't create the album") }
         albumIDs[title] = id
+        if let u = o["productUrl"] as? String { var m = albumURLs; m[title] = u; albumURLs = m }
         return id
     }
 

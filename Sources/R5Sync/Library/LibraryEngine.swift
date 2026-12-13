@@ -944,7 +944,8 @@ final class LibraryEngine: ObservableObject {
         let files = rels.map { (url: shareURL($0), description: catalog[$0]?.caption) }
         do {
             let n = try await g.upload(files, album: album) { [weak self] done, _ in self?.job?.index = done; self?.job?.current = "\(done) uploaded" }
-            finish("Added \(n) photo(s) to the Google Photos album “\(album)”")
+            let link = g.albumURLs[album].map { " · open it and tap Share for a link: \($0)" } ?? ""
+            finish("Added \(n) photo(s) to the Google Photos album “\(album)”" + link)
         } catch {
             job?.failed = rels.count - (job?.index ?? 0)
             finish("Google Photos upload stopped: \(error.localizedDescription)")

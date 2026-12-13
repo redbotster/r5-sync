@@ -415,7 +415,7 @@ extension ControlServer {
             let g = GooglePhotos.shared
             return (200, ["configured": g.isConfigured, "signed_in": g.signedIn, "status": g.status,
                           "client_id": g.clientID.isEmpty ? NSNull() : g.clientID as Any,
-                          "sign_in_url": g.pendingURL?.absoluteString as Any? ?? NSNull()])
+                          "sign_in_url": g.pendingURL?.absoluteString as Any? ?? NSNull(), "albums": g.albumURLs])
         case ("POST", "/google"):
             // {"client_id","client_secret"} · {"sign_in":true, "open":bool} → consent URL · {"redirect_url"} finishes it · {"sign_out":true}
             let g = GooglePhotos.shared

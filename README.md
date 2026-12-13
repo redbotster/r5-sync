@@ -330,7 +330,9 @@ r5sync gphotos --status
 
 Then choose **Share → Upload to Google Photos album…** in the library, or run
 `r5sync gphotos --album NAME --filter picks`. The app can only add photos and manage the albums it
-created; it can't read the rest of your Google Photos. The sign-in token is kept in your Keychain.
+created; it can't read the rest of your Google Photos. The sign-in token is kept in your Keychain. When an upload
+finishes, the album's address is shown. Since March 2025 Google no longer lets apps share albums, so open the
+album and tap **Share → Create link** yourself.
 
 **Amazon Photos** gives Prime members unlimited full-resolution photo storage (RAW included). Install
 Amazon Photos for Mac and add `~/Pictures/R5` as a backup folder in its settings.
