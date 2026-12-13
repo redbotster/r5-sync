@@ -336,6 +336,7 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
 
     /// Where this file should land, or nil if we already have it.
     private func plan(_ f: RemoteFile) -> URL? {
+        if f.size == 0 { return nil }   // empty on the card itself (failed write in camera): nothing to copy
         var folder = syncDest
         if organizeByDate {
             folder.appendPathComponent(f.date.map { Self.dayFormat.string(from: $0) } ?? "Undated")
@@ -629,6 +630,7 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
                 for f in files {
                     let key = "\(f.name)|\(f.size)"
                     guard seen.insert(key).inserted else { continue }   // second card's copy of the same shot
+                    if f.size == 0 { st.empty += 1; continue }   // nothing on the card to lose
                     st.total += 1
                     let day = byDate ? (f.date.map { SyncEngine.dayFormat.string(from: $0) } ?? "Undated") + "/" : ""
                     func has(_ root: URL) -> Bool {
@@ -724,13 +726,18 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
         // Build the work list.
         var items: [PlanItem] = []
         var reserved = Set<String>()
+        var emptyOnCard: [String] = []
         for src in sources where src.isReady {
             guard let files = try? await src.listFiles() else { continue }
             for f in files.sorted(by: { ($0.date ?? .distantPast) < ($1.date ?? .distantPast) }) {
+                if f.size == 0 && range.contains(f.date) { if !emptyOnCard.contains(f.name) { emptyOnCard.append(f.name) }; continue }
                 guard range.contains(f.date), let t = plan(f), !reserved.contains(t.path) else { continue }
                 reserved.insert(t.path)
                 items.append(PlanItem(file: f, target: t))
             }
+        }
+        if !emptyOnCard.isEmpty {
+            warn("Skipping \(emptyOnCard.count) file(s) that are 0 bytes on the card itself (the camera never finished writing them): \(emptyOnCard.prefix(8).joined(separator: ", "))")
         }
         progress = SyncProgress(total: items.count, bytesTotal: items.reduce(0) { $0 + $1.file.size })
         if !range.isAll { info("Date filter: \(range.label)") }
@@ -749,7 +756,9 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
         for (i, item) in items.enumerated() {
             if cancelRequested { warn("Cancelled."); break }
             if consecutiveFailures >= 3 {
-                abortReason = "The camera stopped sending data (3 files in a row failed). Turn the camera OFF and ON, then press Sync again — already-copied files are kept and skipped. A USB 3 cable plugged straight into the Mac, or a card reader, is more reliable."
+                abortReason = sources.contains(where: { $0.isReady && $0.kind == .camera })
+                    ? "The camera stopped sending data (3 files in a row failed). Turn the camera OFF and ON, then press Sync again — already-copied files are kept and skipped. A USB 3 cable plugged straight into the Mac, or a card reader, is more reliable."
+                    : "The card stopped returning data (3 files in a row failed). Eject the card, reseat it in the reader, then press Sync again — already-copied files are kept and skipped."
                 err(abortReason!)
                 break
             }

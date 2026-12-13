@@ -86,23 +86,30 @@ struct SafeStatus: Equatable {
     var onBoth = 0
     var missing: [String] = []        // on neither (first few)
     var missingCount = 0
+    var empty = 0                     // 0-byte files on the card (never written by the camera)
     var nasChecked = false
     var checkedAt = Date()
 
-    /// Two copies (Mac + NAS) of everything, or one copy when no NAS is set up.
-    var safe: Bool { total > 0 && missingCount == 0 && (!nasChecked || onBoth == total) }
+    /// Every file has at least one verified copy (Mac or NAS). The headline says how many have only one.
+    var safe: Bool { total > 0 && missingCount == 0 }
     var headline: String {
         if total == 0 { return "No files" }
         if missingCount > 0 { return "Not safe to format: \(missingCount) file\(missingCount == 1 ? "" : "s") not copied yet" }
+        let note = empty > 0 ? " (\(empty) empty file\(empty == 1 ? "" : "s") on the card skipped)" : ""
         if nasChecked {
-            return onBoth == total ? "Safe to format: all \(total) files are on your Mac and the NAS"
-                                   : "\(total - onBoth) file\(total - onBoth == 1 ? "" : "s") have only one copy (Mac or NAS)"
+            if onBoth == total { return "Safe to format: all \(total) files are on your Mac and the NAS" + note }
+            let nasOnly = onNAS - onBoth, macOnly = onMac - onBoth
+            var parts: [String] = []
+            if onBoth > 0 { parts.append("\(onBoth) on Mac + NAS") }
+            if nasOnly > 0 { parts.append("\(nasOnly) on the NAS only") }
+            if macOnly > 0 { parts.append("\(macOnly) on the Mac only") }
+            return "Safe to format: all \(total) files are copied — " + parts.joined(separator: ", ") + note
         }
-        return "All \(total) files are on your Mac (one copy; add a NAS backup for two)"
+        return "Safe to format: all \(total) files are on your Mac (one copy; add a NAS backup for two)" + note
     }
     var json: [String: Any] {
         ["safe_to_format": safe, "total": total, "on_mac": onMac, "on_nas": onNAS, "on_both": onBoth,
-         "missing": missingCount, "missing_examples": missing, "nas_checked": nasChecked, "summary": headline]
+         "missing": missingCount, "missing_examples": missing, "empty_on_card": empty, "nas_checked": nasChecked, "summary": headline]
     }
 }
 

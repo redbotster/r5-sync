@@ -113,12 +113,12 @@ import CoreImage
         #expect(!b.includes("2026-12-12/4P0A1.CR3"))
         #expect(ExtraBackup(path: "/tmp/x").includes("2026-12-12/4P0A1.CR3"))
     }
-    @Test func safeToFormatNeedsTwoCopies() {
+    @Test func safeToFormatNeedsEveryFileCopied() {
         var s = SafeStatus(nasChecked: true)
-        s.total = 10; s.onMac = 10; s.onNAS = 9; s.onBoth = 9
-        #expect(!s.safe)
-        s.onNAS = 10; s.onBoth = 10
-        #expect(s.safe)
+        s.total = 10; s.onMac = 2; s.onNAS = 10; s.onBoth = 2; s.empty = 1
+        #expect(s.safe && s.headline.contains("8 on the NAS only") && s.headline.contains("1 empty"))
+        s.onNAS = 10; s.onMac = 10; s.onBoth = 10
+        #expect(s.safe && s.headline.contains("Mac and the NAS"))
         s.missingCount = 1
         #expect(!s.safe && s.headline.hasPrefix("Not safe"))
     }
