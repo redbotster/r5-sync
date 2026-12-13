@@ -508,6 +508,9 @@ extension ControlServer {
             if let rel = obj["open"] as? String { NotificationCenter.default.post(name: .r5OpenPhoto, object: rel) }
             if obj["close"] as? Bool == true { NotificationCenter.default.post(name: .r5OpenPhoto, object: nil) }
             if let c = obj["compare"] as? [String] { NotificationCenter.default.post(name: .r5OpenPhoto, object: c) }
+            // Viewer: {"zoom":"actual"|"fit"|"in"|"out"}, {"step":1|-1}
+            if let z = obj["zoom"] as? String { NotificationCenter.default.post(name: .r5ViewerCommand, object: "zoom:" + z) }
+            if let st = obj["step"] as? Int { NotificationCenter.default.post(name: .r5ViewerCommand, object: "step:\(st)") }
             if let st = obj["stack"] as? Bool { SyncEngine.defaults.set(st, forKey: "stackBursts") }
             if let path = obj["snapshot"] as? String {
                 // One PNG per visible window (main window first, then sheets/panels): path, path-1, path-2…
@@ -613,4 +616,5 @@ fileprivate struct HTTPRequest {
 extension Notification.Name {
     /// Object: a library-relative path to open in the viewer, or nil to close it.
     static let r5OpenPhoto = Notification.Name("r5OpenPhoto")
+    static let r5ViewerCommand = Notification.Name("r5ViewerCommand")
 }

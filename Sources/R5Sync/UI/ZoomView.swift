@@ -149,6 +149,8 @@ final class ZoomScrollView: NSScrollView {
     }
 
     func load(preview: URL, full: URL) {
+        // Zoomed in when you step to the next photo? Stay at the same zoom and spot (checking focus across a burst).
+        let carry = (userZoomed && sized) ? relativeState : nil
         previewURL = preview; fullURL = full; loadedFull = false; userZoomed = false; loadedAt = Date(); sized = false
         let token = UUID(); loadToken = token
         // Prefetched by the viewer: show it this frame, no flash of black.
@@ -170,6 +172,7 @@ final class ZoomScrollView: NSScrollView {
                 self.sized = true
                 self.imageView.frame = NSRect(origin: .zero, size: self.docSize)
                 self.fitToWindow(animated: false)
+                if let carry { self.apply(relative: carry) }
             }
         }
     }
@@ -261,9 +264,10 @@ final class ZoomScrollView: NSScrollView {
     private func loadFullIfNeeded() {
         guard !loadedFull, magnification > fitMagnification * 1.1, let full = fullURL else { return }
         loadedFull = true
+        if let cg = FullImageCache.shared.get(full) { imageView.image = NSImage(cgImage: cg, size: .zero); return }
         let token = loadToken
         Task.detached(priority: .userInitiated) {
-            guard let cg = Self.decode(full, maxPixel: nil) else { return }
+            guard let cg = FullImageCache.shared.load(full) else { return }
             await MainActor.run {
                 guard self.loadToken == token else { return }
                 self.imageView.image = NSImage(cgImage: cg, size: .zero)
@@ -299,5 +303,42 @@ struct ZoomControls: View {
         .padding(.horizontal, 10).padding(.vertical, 6)
         .background(.ultraThinMaterial, in: Capsule())
         .padding(12)
+    }
+}
+
+
+/// Full-resolution images (≈180 MB each decoded for 45 MP) for 100% zoom: the last few stay in memory,
+/// and the viewer decodes the next photo ahead while you're zoomed in.
+final class FullImageCache: @unchecked Sendable {
+    static let shared = FullImageCache()
+    private let cache = NSCache<NSURL, CGImage>()
+    private let queue = OperationQueue()
+    private let lock = NSLock()
+    private var pending: Set<URL> = []
+    init() {
+        let ram = Int(ProcessInfo.processInfo.physicalMemory)
+        cache.totalCostLimit = max(400 << 20, min(1200 << 20, ram / 8))
+        queue.maxConcurrentOperationCount = 1
+        queue.qualityOfService = .utility
+    }
+
+    func get(_ url: URL) -> CGImage? { cache.object(forKey: url as NSURL) }
+
+    func load(_ url: URL) -> CGImage? {
+        if let c = get(url) { return c }
+        guard let cg = ImageDecode.decode(url, maxPixel: nil) else { return nil }
+        cache.setObject(cg, forKey: url as NSURL, cost: cg.bytesPerRow * cg.height)
+        return cg
+    }
+
+    func prefetch(_ urls: [URL]) {
+        for u in urls where get(u) == nil {
+            lock.lock(); let fresh = pending.insert(u).inserted; lock.unlock()
+            guard fresh else { continue }
+            queue.addOperation { [self] in
+                _ = load(u)
+                lock.lock(); pending.remove(u); lock.unlock()
+            }
+        }
     }
 }

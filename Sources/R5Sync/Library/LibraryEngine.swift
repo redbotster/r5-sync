@@ -46,7 +46,23 @@ struct AIEditOptions: Codable {
 final class LibraryEngine: ObservableObject {
     var catalog: Catalog
     @Published var revision = 0            // bumps whenever records change (drives the UI)
-    @Published var job: LibraryJob?
+    /// The running job. Progress ticks are published at most ~5×/s: publishing every photo made SwiftUI
+    /// redraw the whole window hundreds of times a second and starved the workers (2× slower builds).
+    var job: LibraryJob? { didSet { jobChanged(started: (oldValue == nil) != (job == nil)) } }
+    private var lastJobPublish = Date.distantPast
+    private var jobPublishPending = false
+    private func jobChanged(started: Bool) {
+        let now = Date()
+        if started || now.timeIntervalSince(lastJobPublish) > 0.2 {
+            objectWillChange.send(); lastJobPublish = now
+        } else if !jobPublishPending {
+            jobPublishPending = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+                guard let self else { return }
+                self.jobPublishPending = false; self.lastJobPublish = Date(); self.objectWillChange.send()
+            }
+        }
+    }
     @Published private(set) var lastJob: LibraryJob?
     @Published private(set) var lastMessage: String?
     var cancelRequested: Bool {
@@ -253,10 +269,12 @@ final class LibraryEngine: ObservableObject {
     func buildThumbnails(rels: [String]?, force: Bool = false) async -> Int {
         await runRefresh()
         let root = self.root
-        let todo = (rels ?? catalog.records.keys.sorted()).filter { force || !ThumbnailCache.exists(root: root, rel: $0) }
+        // Newest shoots first: that's what you open after an import.
+        let todo = (rels ?? catalog.records.keys.sorted(by: >)).filter { force || !ThumbnailCache.exists(root: root, rel: $0) }
         guard !todo.isEmpty else { return 0 }
         guard begin("thumbnails", "Building thumbnails for \(todo.count) photo(s)…", total: todo.count) else { return 0 }
-        await forEach(todo, width: 4, name: { $0 }) { rel in
+        let width = min(8, max(4, ProcessInfo.processInfo.activeProcessorCount / 2))
+        await forEach(todo, width: width, name: { $0 }) { rel in
             try ThumbnailCache.build(root: root, rel: rel, force: force)
         }
         let made = (job?.index ?? 0) - (job?.failed ?? 0)

@@ -523,7 +523,8 @@ Sources/R5Sync/
   UI/LibraryView.swift       Grid with day/scene sections, toolbar, sharing, thumbnail cells
   UI/LibrarySheets.swift     Viewer, AI edit, export, assistant panel, AI settings, video
   UI/ZoomView.swift          Zoomable image (NSScrollView magnification) and zoom controls
-  Library/Catalog.swift      Per-photo records (.r5sync/catalog.json), EXIF summary
+  Library/Catalog.swift      Per-photo records, EXIF summary
+  Library/CatalogStore.swift SQLite storage (.r5sync/catalog.sqlite; one row per photo)
   Library/Thumbnails.swift   Thumbnail/preview cache from embedded JPEGs
   Library/Curator.swift      Vision analysis, sharpness, grouping, verdicts
   Library/Develop.swift      Core Image RAW pipeline, recipes, camera-color calibration

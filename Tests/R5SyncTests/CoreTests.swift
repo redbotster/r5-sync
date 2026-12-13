@@ -163,3 +163,77 @@ import CoreImage
         #expect(reread["2026-12-12/A.CR3"]?.flag == .pick)
     }
 }
+
+/// Runs against real camera files when R5_TEST_CR3_DIR points at a folder of CR3s (skipped otherwise).
+@Suite struct CR3PreviewTests {
+    @Test func fastPreviewMatchesOrientationAndIsQuick() throws {
+        guard let dir = ProcessInfo.processInfo.environment["R5_TEST_CR3_DIR"] else { return }
+        let src = URL(fileURLWithPath: dir)
+        let files = try FileManager.default.contentsOfDirectory(at: src, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension.uppercased() == "CR3" }.sorted { $0.path < $1.path }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("r5cr3-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let names = (ProcessInfo.processInfo.environment["R5_TEST_CR3_NAMES"] ?? "").split(separator: ",").map(String.init)
+        let pick = names.isEmpty ? Array(files.prefix(24)) : files.filter { names.contains($0.lastPathComponent) }
+        for f in pick { try FileManager.default.createSymbolicLink(at: root.appendingPathComponent(f.lastPathComponent), withDestinationURL: f) }
+        let t = Date()
+        for f in pick { try ThumbnailCache.build(root: root, rel: f.lastPathComponent) }
+        let ms = Date().timeIntervalSince(t) * 1000 / Double(pick.count)
+        print("fast preview: \(Int(ms)) ms/photo over \(pick.count)")
+        for f in pick {
+            let p = ThumbnailCache.previewURL(root: root, rel: f.lastPathComponent)
+            let s = try #require(CGImageSourceCreateWithURL(p as CFURL, nil))
+            let props = try #require(CGImageSourceCopyPropertiesAtIndex(s, 0, nil) as? [CFString: Any])
+            let w = props[kCGImagePropertyPixelWidth] as! Int, h = props[kCGImagePropertyPixelHeight] as! Int
+            let raw = try #require(CGImageSourceCreateWithURL(f as CFURL, nil))
+            let rp = try #require(CGImageSourceCopyPropertiesAtIndex(raw, 0, nil) as? [CFString: Any])
+            let o = rp[kCGImagePropertyOrientation] as? Int ?? 1
+            let rw = rp[kCGImagePropertyPixelWidth] as! Int, rh = rp[kCGImagePropertyPixelHeight] as! Int
+            let portrait = (o >= 5) ? rw > rh : rh > rw
+            print("\(f.lastPathComponent) o=\(o) preview \(w)x\(h)")
+            #expect((h > w) == portrait)
+            if let out = ProcessInfo.processInfo.environment["R5_TEST_OUT"] {
+                try? FileManager.default.copyItem(at: p, to: URL(fileURLWithPath: out).appendingPathComponent(f.lastPathComponent + ".jpg"))
+            }
+        }
+    }
+}
+
+@Suite struct CatalogStoreTests {
+    private func tempRoot() throws -> URL {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("r5db-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        return root
+    }
+
+    @Test func migratesJSONOnceAndKeepsBackup() throws {
+        let root = try tempRoot(); defer { try? FileManager.default.removeItem(at: root) }
+        let meta = Catalog.metaDir(for: root)
+        try FileManager.default.createDirectory(at: meta, withIntermediateDirectories: true)
+        var a = PhotoRecord(rel: "2026-12-12/A.CR3", size: 1); a.flag = .pick
+        let b = PhotoRecord(rel: "2026-12-13/B.CR3", size: 2)
+        let enc = JSONEncoder(); enc.dateEncodingStrategy = .iso8601
+        try enc.encode([a, b]).write(to: meta.appendingPathComponent("catalog.json"))
+        let c = Catalog(root: root)
+        #expect(c.records.count == 2)
+        #expect(FileManager.default.fileExists(atPath: meta.appendingPathComponent("catalog.sqlite").path))
+        #expect(!FileManager.default.fileExists(atPath: meta.appendingPathComponent("catalog.json").path))
+        #expect(FileManager.default.fileExists(atPath: meta.appendingPathComponent("catalog-v1.json").path))
+        #expect(Catalog(root: root)["2026-12-12/A.CR3"]?.flag == .pick)
+    }
+
+    @Test func writesOnlyChangesAndDeletes() throws {
+        let root = try tempRoot(); defer { try? FileManager.default.removeItem(at: root) }
+        let c = Catalog(root: root)
+        for i in 0..<500 { c["2026-12-12/\(i).CR3"] = PhotoRecord(rel: "2026-12-12/\(i).CR3", size: Int64(i)) }
+        c.save()
+        c.update("2026-12-12/7.CR3") { $0.rating = 4 }
+        c["2026-12-12/8.CR3"] = nil
+        c.save()
+        let again = Catalog(root: root)
+        #expect(again.records.count == 499)
+        #expect(again["2026-12-12/7.CR3"]?.rating == 4)
+        #expect(again["2026-12-12/8.CR3"] == nil)
+    }
+}

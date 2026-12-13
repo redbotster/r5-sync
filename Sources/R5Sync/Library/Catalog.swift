@@ -108,12 +108,16 @@ enum LibraryFilter: String, CaseIterable, Identifiable, Codable {
     }
 }
 
-/// Persistent per-library state, stored at <library>/.r5sync/catalog.json.
+/// Persistent per-library state, stored in <library>/.r5sync/catalog.sqlite (one row per photo;
+/// older libraries' catalog.json is migrated on first open and kept as catalog-v1.json).
 /// Everything here is derived or a user flag; originals are never modified.
 final class Catalog {
     let root: URL
     private(set) var records: [String: PhotoRecord] = [:]
     private var dirty = false { didSet { if dirty { generation &+= 1 } } }
+    private var changed: Set<String> = []
+    private var removed: Set<String> = []
+    private let store: CatalogStore?
     /// Bumps on every change to the records, so callers can cache derived lists safely.
     private(set) var generation = 0
 
@@ -151,17 +155,29 @@ final class Catalog {
 
     init(root: URL) {
         self.root = root
+        store = CatalogStore(directory: Catalog.metaDir(for: root))
         load()
     }
 
     func load() {
         Self.flush()
+        if let store, !store.isEmpty {
+            setAll(store.loadAll())
+            return
+        }
         guard let data = try? Data(contentsOf: fileURL) else { return }
         let dec = JSONDecoder(); dec.dateDecodingStrategy = .iso8601
-        if let list = try? dec.decode([PhotoRecord].self, from: data) {
-            records = Dictionary(list.map { ($0.rel, $0) }, uniquingKeysWith: { a, _ in a })
-            generation &+= 1
+        guard let list = try? dec.decode([PhotoRecord].self, from: data) else { return }
+        setAll(list)
+        // One-time move to SQLite; the JSON stays behind as a backup.
+        if let store, store.write(upserts: list, deletes: []) {
+            try? FileManager.default.moveItem(at: fileURL, to: metaDir.appendingPathComponent("catalog-v1.json"))
         }
+    }
+
+    private func setAll(_ list: [PhotoRecord]) {
+        records = Dictionary(list.map { ($0.rel, $0) }, uniquingKeysWith: { a, _ in a })
+        generation &+= 1
     }
 
     /// Writes happen in the background, in order, so flagging photos never waits on the disk (or the NAS).
@@ -170,6 +186,12 @@ final class Catalog {
     func save() {
         guard dirty else { return }
         dirty = false
+        if let store {
+            let upserts = changed.compactMap { records[$0] }, deletes = Array(removed.subtracting(changed))
+            changed.removeAll(); removed.removeAll()
+            Self.writer.async { store.write(upserts: upserts, deletes: deletes) }
+            return
+        }
         let snapshot = records, dir = metaDir, url = fileURL
         Self.writer.async {
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -186,13 +208,18 @@ final class Catalog {
 
     subscript(rel: String) -> PhotoRecord? {
         get { records[rel] }
-        set { records[rel] = newValue; dirty = true }
+        set {
+            records[rel] = newValue
+            if newValue == nil { removed.insert(rel); changed.remove(rel) } else { changed.insert(rel) }
+            dirty = true
+        }
     }
 
     func update(_ rel: String, _ change: (inout PhotoRecord) -> Void) {
         guard var r = records[rel] else { return }
         change(&r)
         records[rel] = r
+        changed.insert(rel)
         dirty = true
     }
 
@@ -223,13 +250,14 @@ final class Catalog {
             }
             if let old = records[rel] { rec.flag = old.flag; rec.edits = old.edits; rec.exports = old.exports }
             records[rel] = rec
+            changed.insert(rel)
             dirty = true
         }
-        for rel in records.keys where !seen.contains(rel) { records.removeValue(forKey: rel); dirty = true }
+        for rel in records.keys where !seen.contains(rel) { records.removeValue(forKey: rel); removed.insert(rel); changed.remove(rel); dirty = true }
         // Forget edits the user deleted in Finder.
         for (rel, r) in records where !r.edits.isEmpty {
             let kept = r.edits.filter { fm.fileExists(atPath: root.appendingPathComponent($0).path) }
-            if kept.count != r.edits.count { records[rel]?.edits = kept; dirty = true }
+            if kept.count != r.edits.count { records[rel]?.edits = kept; changed.insert(rel); dirty = true }
         }
         save()
     }

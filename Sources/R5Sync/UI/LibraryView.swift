@@ -93,6 +93,8 @@ struct AsyncImageView: View {
     let url: URL
     var maxPixel: Int? = nil
     var contentMode: ContentMode = .fit
+    /// Changes when new thumbnails may exist (library revision); a missing image retries then.
+    var reloadKey = 0
     @State private var image: NSImage?
 
     var body: some View {
@@ -104,7 +106,7 @@ struct AsyncImageView: View {
                 Rectangle().fill(.quaternary)
             }
         }
-        .task(id: url.path) {
+        .task(id: "\(url.path)|\(image == nil ? reloadKey : 0)") {
             if let c = ImageCache.shared.cached(url, maxPixel: maxPixel) { image = c; return }
             image = nil
             image = await ImageCache.shared.image(url, maxPixel: maxPixel)
@@ -705,7 +707,7 @@ struct ThumbCell: View {
             .frame(maxWidth: .infinity)
             .frame(height: fill ? size : size * 0.75)
             .overlay {
-                AsyncImageView(url: library.thumbURL(record.rel), contentMode: fill ? .fill : .fit)
+                AsyncImageView(url: library.thumbURL(record.rel), contentMode: fill ? .fill : .fit, reloadKey: library.revision)
                     .opacity(record.isHidden ? 0.4 : 1)
             }
             .clipShape(RoundedRectangle(cornerRadius: 4))

@@ -39,6 +39,21 @@ enum ThumbnailCache {
             try write(resize(frame, maxPixel: thumbSize), to: thumbURL(root: root, rel: rel), quality: 0.8)
             return
         }
+        // Canon CR3: use the camera's own 1620 px preview JPEG (≈10× faster than decoding the 45 MP one).
+        if (rel as NSString).pathExtension.lowercased() == "cr3", let fast = CR3Preview.extract(src) {
+            let orientation = CR3Preview.orientation(src)
+            if orientation == 1 {
+                try FileManager.default.createDirectory(at: previewURL(root: root, rel: rel).deletingLastPathComponent(), withIntermediateDirectories: true)
+                try fast.write(to: previewURL(root: root, rel: rel), options: .atomic)
+                if let small = CR3Preview.decode(fast, orientation: 1, maxPixel: thumbSize) {
+                    try write(small, to: thumbURL(root: root, rel: rel), quality: 0.8); return
+                }
+            } else if let img = CR3Preview.decode(fast, orientation: orientation, maxPixel: nil) {
+                try write(img, to: previewURL(root: root, rel: rel), quality: 0.85)
+                try write(resize(img, maxPixel: thumbSize), to: thumbURL(root: root, rel: rel), quality: 0.8)
+                return
+            }
+        }
         guard let source = CGImageSourceCreateWithURL(src as CFURL, nil) else { throw SyncError("Can't open \(rel)") }
         let opts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageIfAbsent: true,   // use the embedded preview when there is one
@@ -81,5 +96,63 @@ enum ThumbnailCache {
     static func loadCG(_ url: URL) -> CGImage? {
         guard let s = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         return CGImageSourceCreateImageAtIndex(s, 0, nil)
+    }
+}
+
+
+/// Reads the ~1620×1080 preview JPEG that Canon stores near the start of every CR3 (the PRVW box),
+/// without touching the rest of the 45 MB file — which also keeps NAS reads small.
+enum CR3Preview {
+    static func extract(_ url: URL) -> Data? {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? fh.close() }
+        guard let head = try? fh.read(upToCount: 1 << 20), let tag = head.range(of: Data("PRVW".utf8)) else { return nil }
+        let i = tag.lowerBound
+        guard i + 20 <= head.count else { return nil }
+        func u32(_ o: Int) -> Int { head[o..<o + 4].reduce(0) { $0 << 8 | Int($1) } }
+        let length = u32(i + 16), start = i + 20
+        guard length > 1000, length < 8 << 20 else { return nil }
+        var jpeg: Data
+        if start + length <= head.count {
+            jpeg = head.subdata(in: start..<start + length)
+        } else {
+            jpeg = head.subdata(in: start..<head.count)
+            guard let rest = try? fh.read(upToCount: start + length - head.count) else { return nil }
+            jpeg.append(rest)
+        }
+        // Must be a whole JPEG (SOI … EOI) of a sensible size.
+        guard jpeg.count == length, jpeg.prefix(2) == Data([0xFF, 0xD8]), jpeg.suffix(2) == Data([0xFF, 0xD9]),
+              let src = CGImageSourceCreateWithData(jpeg as CFData, nil),
+              let p = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = p[kCGImagePropertyPixelWidth] as? Int, w >= 1000 else { return nil }
+        return jpeg
+    }
+
+    /// EXIF orientation of the RAW (the PRVW JPEG itself carries none).
+    static func orientation(_ url: URL) -> Int {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let p = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any] else { return 1 }
+        return p[kCGImagePropertyOrientation] as? Int ?? 1
+    }
+
+    /// Decodes the preview with the RAW's orientation applied (by tagging it, then letting ImageIO rotate).
+    static func decode(_ jpeg: Data, orientation: Int, maxPixel: Int?) -> CGImage? {
+        var data = jpeg
+        if orientation != 1 {
+            guard let src = CGImageSourceCreateWithData(jpeg as CFData, nil), let type = CGImageSourceGetType(src) else { return nil }
+            let out = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(out, type, 1, nil) else { return nil }
+            var err: Unmanaged<CFError>?
+            let meta = [kCGImageDestinationOrientation: orientation] as CFDictionary
+            guard CGImageDestinationCopyImageSource(dest, src, meta, &err) else { return nil }
+            data = out as Data
+        }
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(src, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel ?? 4000,
+        ] as CFDictionary)
     }
 }

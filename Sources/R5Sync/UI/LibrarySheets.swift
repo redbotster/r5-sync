@@ -65,6 +65,17 @@ struct PhotoViewer: View {
         .onAppear { focused = true; installKeys() }
         .onDisappear { if let m = keyMonitor { NSEvent.removeMonitor(m); keyMonitor = nil } }
         .onChange(of: current) { nav.selection = [current]; nav.viewer = current }
+        .onChange(of: zoom.isFit) { if !zoom.isFit { prefetchFullNeighbours() } }
+        .onReceive(NotificationCenter.default.publisher(for: .r5ViewerCommand)) { n in
+            switch n.object as? String ?? "" {
+            case "zoom:actual": zoom.actualPixels()
+            case "zoom:fit": zoom.fit()
+            case "zoom:in": zoom.zoomIn()
+            case "zoom:out": zoom.zoomOut()
+            case let c where c.hasPrefix("step:"): step(Int(c.dropFirst(5)) ?? 1)
+            default: break
+            }
+        }
         .toolbar {
             ToolbarItemGroup(placement: .principal) {
                 Button { step(-1) } label: { Image(systemName: "chevron.backward.circle") }.disabled(index == 0).help("Previous (←)")
@@ -104,6 +115,14 @@ struct PhotoViewer: View {
             }
             PreviewCache.shared.prefetch(urls)
         }
+        if !zoom.isFit { prefetchFullNeighbours() }
+    }
+
+    /// While you're zoomed in (checking focus), the next photo's full-size image is decoded in the background.
+    private func prefetchFullNeighbours() {
+        let i = index
+        let next = [i + 1, i - 1].filter { rels.indices.contains($0) }.map { rels[$0] }.filter { !Catalog.isVideo($0) }
+        FullImageCache.shared.prefetch(next.map { library.originalURL($0) })
     }
 
     private func step(_ d: Int) {
