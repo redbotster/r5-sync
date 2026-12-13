@@ -58,6 +58,35 @@ struct MCPServer {
          "inputSchema": obj(target.merging(["action": ["type": "string", "enum": ["ai-edit", "ai-curate"]]]) { a, _ in a })],
         ["name": "describe_photos", "description": "AI captions + keywords (costs money).", "inputSchema": obj(target)],
         ["name": "list_presets", "description": "Style presets for ai_edit.", "inputSchema": obj([:])],
+        ["name": "card_problems", "description": "Problem files on connected cards: empty on the card (unrecoverable) or failed to copy, with reasons.",
+         "inputSchema": obj([:])],
+        ["name": "retry_failed", "description": "Copy again only the files that failed last time.", "inputSchema": obj([:])],
+        ["name": "check_card", "description": "Byte-for-byte check: read every Mac/NAS copy of a card's files and compare SHA-256. Long-running; poll card_check_result. Required before formatting.",
+         "inputSchema": obj(["source": ["type": "string", "description": "Card name, e.g. EOS_DIGITAL (default: first card)"]])],
+        ["name": "card_check_result", "description": "Result of the last byte-for-byte check and whether formatting is allowed (formatting itself is only done by the person, in the app).",
+         "inputSchema": obj(["source": ["type": "string"]])],
+        ["name": "list_shoots", "description": "Shoots (events spanning consecutive days) with names, day folders and counts.", "inputSchema": obj([:])],
+        ["name": "name_shoots", "description": "Claude names unnamed shoots (≈ $0.01 each); all=true renames every shoot.",
+         "inputSchema": obj(["all": ["type": "boolean"]])],
+        ["name": "rename_shoot", "description": "Set a shoot's name (id = its first day folder); empty name reverts to dates.",
+         "inputSchema": obj(["id": ["type": "string"], "name": ["type": "string"]], ["id"])],
+        ["name": "review_progress", "description": "How many of your own picks/hides exist (taste learning needs 8 of each) and how many photos are unreviewed.",
+         "inputSchema": obj(["folder": ["type": "string"]])],
+        ["name": "search_everywhere", "description": "Search this library and the NAS library (older shoots) by captions, keywords, notes, names.",
+         "inputSchema": obj(["query": ["type": "string"]], ["query"])],
+        ["name": "ai_edit_scene", "description": "Claude edits the best frame of the photo's scene; its look is applied to the rest of the scene for free.",
+         "inputSchema": obj(["path": ["type": "string"], "instruction": ["type": "string"], "preset": ["type": "string"]], ["path"])],
+        ["name": "make_looks", "description": "Claude proposes 3 different looks for one photo (≈ $0.05); returns names, summaries and preview JPEG paths. Then adopt_look keeps one.",
+         "inputSchema": obj(["path": ["type": "string"], "hint": ["type": "string"]], ["path"])],
+        ["name": "adopt_look", "description": "Keep look index 0–2 from make_looks as a full-size edit; preset_name also saves it as a free reusable preset.",
+         "inputSchema": obj(["index": ["type": "integer"], "preset_name": ["type": "string"]], ["index"])],
+        ["name": "ai_edit_sample", "description": "Bulk AI edit that edits 3 spread-out samples first; then pending_edits shows them and approve_edits runs the rest.",
+         "inputSchema": obj(target.merging(["instruction": ["type": "string"], "preset": ["type": "string"], "economy": ["type": "boolean"]]) { a, _ in a })],
+        ["name": "pending_edits", "description": "The sample edits waiting for approval and the estimated cost of the rest.", "inputSchema": obj([:])],
+        ["name": "approve_edits", "description": "Run the rest of a sampled bulk edit (economy=true for batch price), or discard=true.",
+         "inputSchema": obj(["economy": ["type": "boolean"], "discard": ["type": "boolean"]])],
+        ["name": "make_gallery", "description": "Build a self-contained web gallery folder (index.html + photos) of the given photos (default: picks).",
+         "inputSchema": obj(target.merging(["title": ["type": "string"], "destination": ["type": "string"]]) { a, _ in a })],
         ["name": "show_in_app", "description": "Navigate the R5 Sync window: nav='import' | 'c:best' | 'd:2026-12-12', open=path to view a photo.",
          "inputSchema": obj(["nav": ["type": "string"], "open": ["type": "string"]])],
     ]
@@ -157,6 +186,24 @@ struct MCPServer {
             guard let o = cli.get("/ai") else { return (text(["error": "not responding"]), true) }
             return (text(["presets": o["presets"] ?? []]), false)
         case "show_in_app": return post("/ai/ui", a)
+        case "card_problems": return get("/issues")
+        case "retry_failed": return post("/retry", a)
+        case "check_card": return post("/check", a)
+        case "card_check_result": return get("/check" + ((a["source"] as? String).map { "?source=" + ($0.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? $0) } ?? ""))
+        case "list_shoots": return get("/library/shoots")
+        case "name_shoots": return post("/library/shoots/name", a)
+        case "rename_shoot": return post("/library/shoots/rename", a)
+        case "review_progress": return get("/library/review" + ((a["folder"] as? String).map { "?folder=" + $0 } ?? ""))
+        case "search_everywhere":
+            let q = (a["query"] as? String ?? "").addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
+            return get("/library/search?everywhere=1&limit=100&q=" + q)
+        case "ai_edit_scene": return post("/library/edit-scene", a)
+        case "make_looks": return post("/library/variants", a)
+        case "adopt_look": return post("/library/variants/adopt", a)
+        case "ai_edit_sample": var b = a; b["sample"] = true; return post("/library/edit", b)
+        case "pending_edits": return get("/library/edit/pending")
+        case "approve_edits": return post("/library/edit/approve", a)
+        case "make_gallery": var b = a; if b["paths"] == nil && b["folder"] == nil && b["filter"] == nil { b["filter"] = "picks" }; return post("/library/gallery", b)
         default: return (text(["error": "Unknown tool \(name)"]), true)
         }
     }

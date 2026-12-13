@@ -59,7 +59,8 @@ final class ControlServer {
                 var buf = buffer
                 if let data { buf.append(data) }
                 if let req = HTTPRequest(buf) {
-                    let (code, body) = self.route(req)
+                    var (code, body) = self.route(req)
+                    if let d = body as? DeferredReply { (code, body) = await d.run() }
                     self.respond(conn, code: code, body: body)
                 } else if done || error != nil || buf.count > 1_000_000 {
                     conn.cancel()
@@ -138,6 +139,37 @@ final class ControlServer {
             if engine.nasTarget == nil && engine.extraBackups.isEmpty { return (400, ["error": "No NAS or backup folder set up"]) }
             Task { await engine.backupNow() }
             return (202, ["started": true])
+        case ("GET", "/update"):
+            return (200, Updater.shared.json)
+        case ("POST", "/update/check"):
+            return (200, DeferredReply { _ = await Updater.shared.check(); return (200, Updater.shared.json) })
+        case ("GET", "/issues"):
+            return (200, ["issues": engine.issues.map(\.json)])
+        case ("POST", "/retry"):
+            if engine.syncing { return (409, ["started": false, "error": "A sync is already running"]) }
+            let n = engine.issues.filter { $0.kind == .failed }.count
+            if n == 0 { return (200, ["started": false, "message": "No failed files to retry"]) }
+            Task { await engine.retryFailed() }
+            return (202, ["started": true, "files": n])
+        case ("POST", "/check"), ("GET", "/check"), ("POST", "/format"):
+            let obj = (try? JSONSerialization.jsonObject(with: r.body)) as? [String: Any] ?? [:]
+            let want = obj["source"] as? String ?? r.query["source"]
+            guard let src = engine.sources.first(where: { want == nil ? $0.kind == .card : ($0.id == want || $0.displayName == want) })
+                    ?? (want == nil ? engine.sources.first : nil) else { return (404, ["error": "No such card or camera connected"]) }
+            if r.method == "GET" {
+                return (200, ["source": src.id, "check": engine.deepChecks[src.id]?.json ?? NSNull(),
+                              "format_blocked": engine.formatBlocker(sourceID: src.id) as Any? ?? NSNull()])
+            }
+            if r.path == "/check" {
+                if engine.syncing { return (409, ["started": false, "error": "A sync is already running"]) }
+                Task { await engine.deepCheck(sourceID: src.id) }
+                return (202, ["started": true, "source": src.id])
+            }
+            let eng = self.engine, confirm = obj["confirm"] as? String ?? "", id = src.id
+            return (200, DeferredReply {
+                let res = await eng.formatCard(sourceID: id, confirmName: confirm)
+                return (res.ok ? 200 : 409, ["ok": res.ok, "message": res.message])
+            })
         case ("POST", "/verify"):
             if engine.syncing { return (409, ["started": false, "error": "A sync is already running"]) }
             let obj = (try? JSONSerialization.jsonObject(with: r.body)) as? [String: Any] ?? [:]
@@ -278,6 +310,10 @@ extension ControlServer {
             if let p = o.preset, AISettings.preset(named: p) == nil { return (400, ["error": "No preset named \(p)"]) }
             o.referencePath = obj["reference_path"] as? String
             o.economy = obj["economy"] as? Bool ?? false
+            if obj["sample"] as? Bool == true {
+                Task { await library.aiEditWithSample(rels: rels, options: o, sampleSize: obj["sample_size"] as? Int ?? 3) }
+                return (202, ["started": true, "photos": rels.count, "sample": true, "next": "GET /library/edit/pending, then POST /library/edit/approve"])
+            }
             Task { await library.aiEdit(rels: rels, options: o) }
             return (202, ["started": true, "photos": rels.count,
                           "estimated_usd": (library.aiEditEstimate(count: rels.count, economy: o.economy) * 100).rounded() / 100, "economy": o.economy])
@@ -357,6 +393,73 @@ extension ControlServer {
             return (200, ["anchor": m.anchor, "name": m.label, "count": m.rels.count, "paths": m.rels])
         case ("POST", "/library/undo"):
             library.undo(); return (200, ["ok": true])
+        case ("GET", "/library/search") where r.query["everywhere"] != nil:
+            let nas = engine.nasTarget?.mountedRoot().map { root in engine.nasTarget!.subpath.isEmpty ? root : root.appendingPathComponent(engine.nasTarget!.subpath) }
+            let hits = library.searchEverywhere(r.query["q"] ?? "", otherRoots: [nas, engine.destination].compactMap { $0 })
+            return (200, ["count": hits.count, "photos": hits.prefix(Int(r.query["limit"] ?? "") ?? 200).map { h -> [String: Any] in
+                var j = h.root == library.root ? library.recordJSON(h.record) : ["path": h.record.rel, "caption": h.record.caption ?? NSNull()]
+                j["location"] = h.location; j["root"] = h.root.path; return j }])
+        case ("GET", "/library/shoots"):
+            return (200, ["shoots": library.shoots.map(\.json)])
+        case ("POST", "/library/shoots/name"):
+            if library.busy { return busy }
+            Task { await library.nameShoots(all: obj["all"] as? Bool ?? false) }
+            return (202, ["started": true])
+        case ("POST", "/library/shoots/rename"):
+            guard let id = obj["id"] as? String else { return (400, ["error": "id (first day folder) required"]) }
+            library.renameShoot(id, to: obj["name"] as? String)
+            return (200, ["ok": true])
+        case ("GET", "/library/review"):
+            let t = library.tasteProgress
+            return (200, ["picks": t.picks, "hides": t.hides, "needed_each": t.needed,
+                          "taste_active": t.picks >= t.needed && t.hides >= t.needed,
+                          "unreviewed": library.reviewQueue(folder: r.query["folder"]).count])
+        case ("POST", "/library/edit-scene"):
+            if library.busy { return busy }
+            if !ClaudeClient.isConfigured { return (400, ["error": "No Claude API key configured"]) }
+            guard let rel = obj["path"] as? String, library.catalog[rel] != nil else { return (400, ["error": "path must be a library photo"]) }
+            var o = AIEditOptions(); o.instruction = obj["instruction"] as? String ?? ""; o.preset = obj["preset"] as? String
+            Task { await library.aiEditScene(of: rel, options: o) }
+            return (202, ["started": true])
+        case ("POST", "/library/variants"):
+            if library.busy { return busy }
+            if !ClaudeClient.isConfigured { return (400, ["error": "No Claude API key configured"]) }
+            guard let rel = obj["path"] as? String, library.catalog[rel] != nil else { return (400, ["error": "path must be a library photo"]) }
+            let lib = library, hint = obj["hint"] as? String ?? ""
+            return (200, DeferredReply {
+                let looks = await lib.makeVariants(for: rel, hint: hint)
+                lib.variants = (rel, looks)
+                return (looks.isEmpty ? 409 : 200, ["path": rel, "looks": looks.enumerated().map { i, v in
+                    ["index": i, "name": v.name, "summary": v.summary, "preview": v.preview.path,
+                     "recipe": (try? JSONSerialization.jsonObject(with: JSONEncoder().encode(v.recipe))) ?? [:]] as [String: Any] }])
+            })
+        case ("POST", "/library/variants/adopt"):
+            guard let v = library.variants, let i = obj["index"] as? Int, v.looks.indices.contains(i) else {
+                return (400, ["error": "Make variants first, then pass index 0–2"]) }
+            let lib = library, preset = obj["preset_name"] as? String
+            return (200, DeferredReply {
+                let out = await lib.adoptVariant(v.looks[i], for: v.rel, presetName: preset)
+                return (out == nil ? 409 : 200, ["edit": out as Any? ?? NSNull(), "preset": preset as Any? ?? NSNull()])
+            })
+        case ("GET", "/library/edit/pending"):
+            guard let p = library.pendingBatch else { return (200, ["pending": NSNull()]) }
+            return (200, ["pending": ["sample": p.sample, "remaining": p.remaining.count, "sample_usd": p.sampleCostUSD,
+                                      "estimate_usd": (p.estimateUSD * 100).rounded() / 100,
+                                      "sample_edits": p.sample.compactMap { library.catalog[$0]?.edits.last }]])
+        case ("POST", "/library/edit/approve"):
+            if library.busy { return busy }
+            guard library.pendingBatch != nil else { return (400, ["error": "Nothing waiting for approval"]) }
+            if obj["discard"] as? Bool == true { library.pendingBatch = nil; return (200, ["discarded": true]) }
+            Task { await library.approvePendingBatch(economy: obj["economy"] as? Bool ?? true) }
+            return (202, ["started": true])
+        case ("POST", "/library/gallery"):
+            if library.busy { return busy }
+            let rels = targets(obj)
+            if rels.isEmpty { return (400, ["error": "No photos matched"]) }
+            let title = obj["title"] as? String ?? "Gallery"
+            let dest = (obj["destination"] as? String).map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath, isDirectory: true) }
+            Task { _ = await library.makeGallery(rels: rels, title: title, destination: dest) }
+            return (202, ["started": true, "photos": rels.count])
         case ("GET", "/library/search"):
             let filter = LibraryFilter(rawValue: r.query["filter"] ?? "all") ?? .all
             let res = library.search(r.query["q"] ?? "", folder: r.query["folder"], filter: filter)
@@ -477,6 +580,9 @@ extension ControlServer {
          }]
     }
 }
+
+/// A route whose answer needs async work (e.g. formatting a card); the server awaits it before replying.
+struct DeferredReply { let run: @MainActor () async -> (Int, Any) }
 
 fileprivate struct HTTPRequest {
     let method: String

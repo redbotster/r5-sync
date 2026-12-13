@@ -55,6 +55,7 @@ struct PhotoViewer: View {
                     }
                 }
                 .overlay(alignment: .bottomTrailing) { if record?.isVideo != true { ZoomControls(state: zoom) } }
+                .overlay(alignment: .top) { reviewBadge }
                 filmstrip
             }
             .frame(minWidth: 600)
@@ -90,6 +91,23 @@ struct PhotoViewer: View {
     private func step(_ d: Int) {
         let i = index + d
         if rels.indices.contains(i) { current = rels[i] }
+        else if d > 0, nav.reviewList != nil { library.say("Review done — every photo in this set has a decision"); nav.viewer = nil }
+    }
+
+    @ViewBuilder private var reviewBadge: some View {
+        if nav.reviewList != nil {
+            let t = library.tasteProgress
+            HStack(spacing: 10) {
+                Text("Review \(index + 1) of \(rels.count)").bold()
+                Text("P pick · X hide · 1–5 stars · ← back")
+                if t.picks < t.needed || t.hides < t.needed {
+                    Text("Learning your taste: \(min(t.picks, t.needed))/\(t.needed) picks, \(min(t.hides, t.needed))/\(t.needed) hides")
+                        .foregroundStyle(.yellow)
+                } else { Label("Curation uses your taste", systemImage: "checkmark.circle.fill").foregroundStyle(.green) }
+            }
+            .font(.caption).foregroundStyle(.white)
+            .padding(.horizontal, 12).padding(.vertical, 6).background(.black.opacity(0.65), in: Capsule()).padding(.top, 10)
+        }
     }
 
     @FocusState private var focused: Bool
@@ -120,7 +138,8 @@ struct PhotoViewer: View {
             case "x": library.setFlag(.hidden, for: [current]); step(1)
             case "u": library.setFlag(.none, for: [current])
             case "0": library.setRating(nil, for: [current])
-            case let c? where ["1", "2", "3", "4", "5"].contains(c): library.setRating(Int(c), for: [current])
+            case let c? where ["1", "2", "3", "4", "5"].contains(c):
+                library.setRating(Int(c), for: [current]); if nav.reviewList != nil { step(1) }
             case "y": if showing != nil { split.toggle() } else { library.say("Pick an edited version to compare before / after") }
             case "+", "=": zoom.zoomIn()
             case "-", "_": zoom.zoomOut()
@@ -317,6 +336,7 @@ struct AIEditSheet: View {
     @State private var format: OutputFormat = .jpeg
     @State private var savePresetName = ""
     @State private var economy = false
+    @State private var sampleFirst = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -338,6 +358,10 @@ struct AIEditSheet: View {
             if targets.count > 1 { Toggle("Keep a consistent look across the batch", isOn: $consistent) }
             Toggle("Economy: half price, results in minutes to an hour (Message Batches)", isOn: $economy)
                 .help("Sends all photos as one batch. Good for big sets you don't need right away.")
+            if targets.count > 4 {
+                Toggle("Edit 3 samples first, then approve the rest", isOn: $sampleFirst)
+                    .help("Claude edits 3 photos spread across the set right away. Check them, then approve the others (at batch price if Economy is on).")
+            }
             HStack {
                 Toggle("Full resolution", isOn: $fullRes)
                 Picker("Format", selection: $format) { Text("JPEG").tag(OutputFormat.jpeg); Text("HEIC").tag(OutputFormat.heic) }.frame(width: 180)
@@ -372,8 +396,8 @@ struct AIEditSheet: View {
                     o.maxPixel = fullRes ? nil : 2048
                     o.format = format
                     o.economy = economy
-                    let t = targets
-                    Task { await library.aiEdit(rels: t, options: o) }
+                    let t = targets, sample = sampleFirst && targets.count > 4
+                    Task { if sample { await library.aiEditWithSample(rels: t, options: o) } else { await library.aiEdit(rels: t, options: o) } }
                     dismiss()
                 }
                 .keyboardShortcut(.defaultAction)
@@ -581,6 +605,7 @@ struct AISettingsView: View {
                     Toggle("Notify me when imports, backups and long jobs finish",
                            isOn: Binding(get: { Notifier.enabled }, set: { Notifier.enabled = $0 }))
                 }
+                Section("Updates") { UpdateRow() }
                 Section("After every sync") {
                     Toggle("Build thumbnails", isOn: $library.autoThumbnails)
                     Toggle("Curate on this Mac (hide blurry, pick best; free)", isOn: $library.autoCurate)
@@ -753,5 +778,26 @@ struct GooglePhotosSettings: View {
             }.foregroundStyle(.secondary)
         }
         .formStyle(.grouped)
+    }
+}
+
+
+struct UpdateRow: View {
+    @ObservedObject private var updater = Updater.shared
+    var body: some View {
+        Toggle("Check GitHub for new versions once a day", isOn: Binding(get: { updater.autoCheck }, set: { updater.autoCheck = $0 }))
+        HStack {
+            if updater.updateAvailable, let l = updater.latest {
+                Label("Version \(l.version) is available (you have \(Updater.currentVersion))", systemImage: "arrow.down.circle.fill")
+                Spacer()
+                Button("Release notes") { NSWorkspace.shared.open(l.page) }
+                Button("Download") { updater.openDownload() }.buttonStyle(.borderedProminent)
+            } else {
+                Text(updater.latest == nil ? "Version \(Updater.currentVersion)" : "Up to date (\(Updater.currentVersion))").foregroundStyle(.secondary)
+                if let e = updater.lastError { Text(e).font(.caption).foregroundStyle(.orange) }
+                Spacer()
+                Button(updater.checking ? "Checking…" : "Check now") { Task { await updater.check() } }.disabled(updater.checking)
+            }
+        }
     }
 }

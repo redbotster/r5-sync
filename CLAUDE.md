@@ -75,3 +75,21 @@ r5sync rate 0-5 PATH...  |  r5sync paste --from EDIT TARGETS  |  r5sync edit --e
   privacy grant, but if a prompt appears the user must click Allow.
 - Reinstalling kills a running sync. Check `r5sync progress` first.
 - A sync is resumable: rerunning skips files that are already complete.
+
+## Card safety, shoots, looks, galleries
+```sh
+r5sync issues | r5sync retry          # empty-on-card / failed files; retry only failures
+r5sync check --card NAME --json       # SHA-256 every Mac/NAS copy vs the card (long; required before format)
+r5sync format --card NAME --confirm NAME   # destructive — never run it unless the user explicitly asks
+r5sync shoots [--name] | r5sync review | r5sync search Q --everywhere
+r5sync looks PATH [--hint T] → r5sync looks PATH --adopt N [--save-as NAME]
+r5sync edit ... --sample → r5sync approve [--now|--discard];  r5sync edit --preset P --scene PATH
+r5sync gallery --filter picks --title T [--to DIR];  r5sync update
+```
+- API: `GET /issues`, `POST /retry`, `POST /check {"source"}`, `GET /check?source=`, `POST /format {"source","confirm"}`,
+  `GET /library/shoots`, `POST /library/shoots/name|rename`, `GET /library/review`, `GET /library/search?everywhere=1&q=`,
+  `POST /library/edit-scene`, `POST /library/variants` (waits, returns looks) + `/library/variants/adopt {"index","preset_name"}`,
+  `POST /library/edit {"sample":true}` + `GET /library/edit/pending` + `POST /library/edit/approve {"economy"|"discard"}`,
+  `POST /library/gallery {"title","destination",targets}`, `GET /update`, `POST /update/check`.
+- The MCP server deliberately has no format tool: formatting is for the person, in the app or CLI.
+- Presets saved from looks carry a `recipe`; applying one is free (no Claude call).

@@ -33,6 +33,7 @@ struct R5SyncApp: App {
                     appDelegate.control?.start()
                     Notifier.requestPermission()
                     ClaudeClient.warmUp()
+                    Updater.shared.checkIfDue()
                 }
         }
         .windowResizability(.contentMinSize)
@@ -397,6 +398,7 @@ struct SourceRow: View {
                 Text("\(st.duplicates) files are second copies (the camera recorded to both cards); each is imported once.")
                     .font(.caption).foregroundStyle(.secondary)
             }
+            if source.isReady { CardTools(source: source) }
         }
         .padding(12)
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
@@ -461,5 +463,100 @@ struct MenuBarContent: View {
         Button("Open Library") { nav.place = .collection(.all); openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true) }
         Divider()
         Button("Quit R5 Sync") { NSApp.terminate(nil) }.keyboardShortcut("q")
+    }
+}
+
+
+// MARK: - Problem files, byte-for-byte check, format
+
+struct CardTools: View {
+    @EnvironmentObject var engine: SyncEngine
+    let source: PhotoSource
+    @State private var showIssues = false
+    @State private var showFormat = false
+    @State private var confirm = ""
+    @State private var formatMessage: String?
+    @State private var formatting = false
+
+    private var issues: [CardIssue] { engine.issues.filter { $0.sourceID == source.id } }
+    private var failed: [CardIssue] { issues.filter { $0.kind == .failed } }
+    private var check: DeepCheck? { engine.deepChecks[source.id] }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !issues.isEmpty {
+                DisclosureGroup(isExpanded: $showIssues) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ForEach(issues) { i in
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Image(systemName: i.kind == .empty ? "doc.badge.ellipsis" : "xmark.octagon.fill")
+                                    .foregroundStyle(i.kind == .empty ? Color.secondary : Color.red)
+                                Text(i.name).font(.caption.monospaced())
+                                Text(i.detail).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                            }
+                        }
+                    }.padding(.top, 4)
+                } label: {
+                    HStack {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        Text(issueSummary).font(.callout)
+                        Spacer()
+                        if !failed.isEmpty {
+                            Button("Retry \(failed.count) failed") { Task { await engine.retryFailed() } }
+                                .disabled(engine.syncing).controlSize(.small)
+                        }
+                    }
+                }
+            }
+            HStack(spacing: 8) {
+                Image(systemName: check?.clean == true ? "checkmark.seal.fill" : "seal")
+                    .foregroundStyle(check?.clean == true ? .green : check?.finished == true ? .orange : .secondary)
+                Text(check?.headline ?? "Copies not checked byte-for-byte yet").font(.callout)
+                    .foregroundStyle(check == nil ? .secondary : .primary)
+                Spacer()
+                Button(check == nil ? "Check copies" : "Check again") { Task { await engine.deepCheck(sourceID: source.id) } }
+                    .disabled(engine.syncing).controlSize(.small)
+                    .help("Reads every copy on the Mac and NAS and compares SHA-256 with the card. Required before formatting.")
+                if source.kind == .card {
+                    Button("Format card…") { confirm = ""; formatMessage = nil; showFormat = true }
+                        .disabled(engine.formatBlocker(sourceID: source.id) != nil).controlSize(.small)
+                        .help(engine.formatBlocker(sourceID: source.id) ?? "Erase this card. Every file is verified as copied.")
+                }
+            }
+        }
+        .sheet(isPresented: $showFormat) { formatSheet }
+    }
+
+    private var issueSummary: String {
+        let e = issues.count - failed.count
+        var parts: [String] = []
+        if !failed.isEmpty { parts.append("\(failed.count) failed to copy") }
+        if e > 0 { parts.append("\(e) empty on the card (unrecoverable)") }
+        return parts.joined(separator: " · ")
+    }
+
+    private var formatSheet: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("Erase \(source.displayName)?", systemImage: "exclamationmark.triangle.fill").font(.title3.bold())
+            Text("All \(check?.total ?? 0) files were read back from your copies and match the card byte-for-byte. A list of everything on the card is saved to the library's .r5sync/cards folder first.")
+            Text("Canon recommends formatting once more in the camera afterwards (Menu › Format card).")
+                .font(.callout).foregroundStyle(.secondary)
+            TextField("Type \(source.displayName) to confirm", text: $confirm).textFieldStyle(.roundedBorder)
+            if let m = formatMessage { Text(m).font(.callout).foregroundStyle(.secondary) }
+            HStack {
+                Spacer()
+                Button("Cancel") { showFormat = false }.keyboardShortcut(.cancelAction)
+                Button(formatting ? "Erasing…" : "Erase card", role: .destructive) {
+                    formatting = true
+                    Task {
+                        let r = await engine.formatCard(sourceID: source.id, confirmName: confirm)
+                        formatting = false; formatMessage = r.message
+                        if r.ok { showFormat = false }
+                    }
+                }
+                .disabled(confirm != source.displayName || formatting)
+            }
+        }
+        .padding(20).frame(width: 440)
     }
 }

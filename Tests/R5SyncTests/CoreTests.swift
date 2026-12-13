@@ -123,3 +123,27 @@ import CoreImage
         #expect(!s.safe && s.headline.hasPrefix("Not safe"))
     }
 }
+
+@Suite struct ExtrasTests {
+    @Test func versionCompare() {
+        #expect(Updater.isNewer("1.2.0", than: "1.1.9"))
+        #expect(Updater.isNewer("1.10", than: "1.9"))
+        #expect(!Updater.isNewer("1.1", than: "1.1.0"))
+        #expect(!Updater.isNewer("1.0.9", than: "1.1"))
+    }
+    @Test func deepCheckNeedsEveryFileMatched() {
+        var d = DeepCheck(); d.total = 3; d.matched = 3; d.finished = true
+        #expect(d.clean)
+        d.missing = ["A.CR3"]
+        #expect(!d.clean && d.headline.contains("1 missing"))
+        var c = DeepCheck(); c.total = 3; c.matched = 3
+        #expect(!c.clean)            // not finished yet
+    }
+    @Test func galleryEscapesCaptions() {
+        let html = LibraryEngine.galleryHTML(title: "A <b>&", items: [("4P0A1", "say \"hi\" <script>")])
+        #expect(html.contains("A &lt;b&gt;&amp;"))
+        #expect(!html.contains("<script>alert"))
+        #expect(html.contains("say &quot;hi&quot; &lt;script&gt;"))
+        #expect(html.contains("photos/4P0A1.jpg"))
+    }
+}

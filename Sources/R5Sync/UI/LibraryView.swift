@@ -51,6 +51,7 @@ struct AsyncImageView: View {
 
 struct LibraryView: View {
     @EnvironmentObject var library: LibraryEngine
+    @EnvironmentObject var engine: SyncEngine
     @EnvironmentObject var nav: Navigator
     @AppStorage("thumbSize", store: SyncEngine.defaults) private var thumbSize: Double = 180
     @AppStorage("thumbFill", store: SyncEngine.defaults) private var thumbFill = true
@@ -139,10 +140,11 @@ struct LibraryView: View {
             if let c = nav.compare, c.count >= 2 {
                 CompareView(rels: c).id(c.joined())
             } else if let current = nav.viewer {
-                PhotoViewer(rels: list.map(\.rel).contains(current) ? list.map(\.rel) : [current], current: current)
-                    .id(nav.place.key)
+                let rels = nav.reviewList ?? list.map(\.rel)
+                PhotoViewer(rels: rels.contains(current) ? rels : [current], current: current)
+                    .id(nav.place.key + (nav.reviewList == nil ? "" : "#review"))
             } else {
-                grid(list).safeAreaInset(edge: .top, spacing: 0) { personBanner }
+                grid(list).safeAreaInset(edge: .top, spacing: 0) { VStack(spacing: 0) { personBanner; pendingBanner; elsewhereBanner } }
             }
         }
         .onChange(of: nav.place) { _, _ in library.personMatches = nil }
@@ -152,6 +154,9 @@ struct LibraryView: View {
         .searchable(text: $nav.query, placement: .toolbar, prompt: "Search captions, tags, notes, names")
         .sheet(isPresented: $showEdit) { AIEditSheet(targets: targetRels(list)) }
         .sheet(isPresented: $showExport) { ExportSheet(targets: targetRels(list)) }
+        .sheet(item: $looksFor) { t in LooksSheet(rel: t.rel) }
+        .sheet(isPresented: $showGallery) { GallerySheet(targets: targetRels(list), defaultTitle: defaultAlbumName.replacingOccurrences(of: "R5 ", with: "")) }
+        .task(id: nav.query) { await countElsewhere() }
         .sheet(item: $albumTarget) { t in
             let targets = targetRels(list)
             VStack(alignment: .leading, spacing: 12) {
@@ -196,6 +201,62 @@ struct LibraryView: View {
 
     @State private var personName = ""
     @State private var naming = false
+    struct LooksTarget: Identifiable { let rel: String; var id: String { rel } }
+    @State private var looksFor: LooksTarget?
+    @State private var showGallery = false
+    @State private var elsewhere = 0
+
+    /// How many matches the search has in the other library (NAS ⇄ Mac), from its saved catalog.
+    private func countElsewhere() async {
+        let q = nav.query.trimmingCharacters(in: .whitespaces)
+        guard q.count >= 2, let other = otherRoot else { elsewhere = 0; return }
+        try? await Task.sleep(nanoseconds: 350_000_000)          // debounce typing
+        guard q == nav.query.trimmingCharacters(in: .whitespaces) else { return }
+        elsewhere = await Task.detached { LibrarySearch(catalog: Catalog(root: other)).search(q).count }.value
+    }
+    private var otherRoot: URL? {
+        let local = engine.destination.standardizedFileURL
+        if library.root.standardizedFileURL != local { return local }
+        return engine.nasTarget.flatMap { t in t.mountedRoot().map { t.subpath.isEmpty ? $0 : $0.appendingPathComponent(t.subpath) } }
+    }
+
+    @ViewBuilder private var elsewhereBanner: some View {
+        if elsewhere > 0, !nav.query.isEmpty, let other = otherRoot {
+            let onNAS = library.root.standardizedFileURL != engine.destination.standardizedFileURL
+            HStack {
+                Image(systemName: "magnifyingglass")
+                Text("\(elsewhere) more match\(elsewhere == 1 ? "" : "es") \(onNAS ? "in the library on this Mac" : "on the NAS (older shoots)")")
+                Spacer()
+                Button(onNAS ? "Search this Mac" : "Search the NAS") {
+                    let q = nav.query
+                    library.setRoot(other); nav.place = .collection(.all); nav.query = q
+                }.controlSize(.small)
+            }
+            .font(.callout).padding(.horizontal, 12).padding(.vertical, 8).background(.bar)
+        }
+    }
+
+    @ViewBuilder private var pendingBanner: some View {
+        if let p = library.pendingBatch {
+            HStack(spacing: 8) {
+                Image(systemName: "wand.and.stars").foregroundStyle(Color.accentColor)
+                Text("\(p.sample.count) sample edits are ready.").bold()
+                ForEach(p.sample, id: \.self) { rel in
+                    if let e = library.catalog[rel]?.edits.last {
+                        AsyncImageView(url: library.root.appendingPathComponent(e), contentMode: .fill)
+                            .frame(width: 44, height: 30).clipShape(RoundedRectangle(cornerRadius: 3))
+                            .onTapGesture { nav.open(rel) }.help("Open \(rel)")
+                    }
+                }
+                Spacer()
+                Text(String(format: "Rest: %d photos ≈ $%.2f", p.remaining.count, p.estimateUSD)).foregroundStyle(.secondary)
+                Button("Discard") { library.pendingBatch = nil }.controlSize(.small)
+                Button("Edit the rest") { Task { await library.approvePendingBatch(economy: p.options.economy) } }
+                    .controlSize(.small).buttonStyle(.borderedProminent).disabled(library.busy)
+            }
+            .font(.callout).padding(.horizontal, 12).padding(.vertical, 8).background(.bar)
+        }
+    }
 
     @ViewBuilder private var personBanner: some View {
         if let m = library.personMatches {
@@ -270,11 +331,17 @@ struct LibraryView: View {
                     .disabled(!(2...4).contains(nav.selection.count))
                     .help("Compare the 2–4 selected photos side by side (C)")
             }
+            if nav.viewer == nil, nav.compare == nil {
+                Button { startReview(list) } label: { Label("Review", systemImage: "rectangle.stack.badge.play") }
+                    .disabled(!list.contains { $0.flag == .none && !$0.isVideo })
+                    .help("Step through photos you haven't decided on: P pick, X hide, 1–5 stars — it moves on by itself. Teaches curation your taste.")
+            }
             Button { showEdit = true } label: { Label("AI Edit", systemImage: "wand.and.stars") }
                 .disabled(library.busy || list.isEmpty)
                 .help("AI-develop the selection (or everything shown) into new copies")
             Menu {
                 Button("Export smaller copies…") { showExport = true }
+                Button("Make web gallery…") { showGallery = true }
                 Divider()
                 Button("Add to Photos album…") { albumTarget = .photos; albumName = defaultAlbumName }
                 Button("Copy to NAS album…") { albumTarget = .nas; albumName = defaultAlbumName }
@@ -477,6 +544,13 @@ struct LibraryView: View {
         }
     }
 
+    private func startReview(_ list: [PhotoRecord]) {
+        let queue = list.filter { $0.flag == .none && !$0.isVideo }.map(\.rel)
+        guard let first = queue.first(where: { nav.selection.contains($0) }) ?? queue.first else { return }
+        nav.reviewList = queue
+        nav.viewer = first
+    }
+
     @ViewBuilder
     private func contextMenu(_ r: PhotoRecord) -> some View {
         let targets = nav.selection.contains(r.rel) ? Array(nav.selection) : [r.rel]
@@ -501,6 +575,15 @@ struct LibraryView: View {
         }
         Divider()
         Button("AI Edit…") { nav.selection = Set(targets); showEdit = true }
+        if targets.count == 1 && !r.isVideo {
+            if r.scene != nil {
+                Button("AI Edit This Scene (best frame → all, ≈ $0.05)") {
+                    var o = AIEditOptions(); o.preset = "Natural pro"
+                    Task { await library.aiEditScene(of: r.rel, options: o) }
+                }.disabled(!ClaudeClient.isConfigured || library.busy)
+            }
+            Button("Try 3 Looks…") { looksFor = LooksTarget(rel: r.rel) }.disabled(!ClaudeClient.isConfigured || library.busy)
+        }
         if let rc = library.copiedRecipe {
             Button("Paste Edit Settings to \(targets.count) (free)  ⇧⌘V") { Task { await library.applyRecipe(rc, to: targets) } }
         }

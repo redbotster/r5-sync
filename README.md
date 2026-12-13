@@ -57,12 +57,21 @@ a warm film look and export them at 2048 px"*.
 | ✨ **AI editing** | Claude looks at a photo and sets develop sliders; R5 Sync renders a **new copy** from the RAW. Style presets, "match this photo's look", batch consistency, and editable recipes. |
 | 💬 **Ask Claude** | Plain-English requests over your library: search, look, flag, edit, export, caption. |
 | 📤 **Exports and sharing** | Smaller copies (1080 / 2048 / 3840 px / full, JPEG or HEIC) in a nested `Exports/<size>px/` folder or any folder you choose, using each photo's edited version when it has one. Plus *Add to Photos album*, *Copy to NAS album*, and AirDrop / Messages / Mail. |
+| 📚 **Shoots** | Consecutive days are grouped into one shoot in the sidebar (a weekend competition, a trip). Claude names them ("Nutcracker dress rehearsal") for about a cent each, or rename them yourself. |
 | 🎬 **Scenes** | Each shoot is split into scenes (routines, sets, locations) from pauses and visual changes. Claude can name them ("Green dress solo", "Parasol group number") for ≈ $0.03 a shoot, and the grid gets jump-to headers. |
-| 🧠 **Learns your taste** | Once you've picked and hidden at least 8 photos each, curation trains a small model on your choices and blends it into the scores. |
+| 🧠 **Learns your taste** | **Review** steps through the photos you haven't decided on: P pick, X hide, 1–5 stars, and it moves on by itself. Once you've picked and hidden 8 photos each, curation trains a small model on your choices and blends it into the scores. |
+| 🎨 **Try 3 looks** | Claude proposes three different grades of one photo in one request. Keep one as a full-size edit and save it as a preset that applies to other photos for free. |
+| 🎞️ **Edit a whole scene** | Claude edits the best frame of a scene and the same look goes onto every other photo in it, free, so a routine looks consistent. |
+| 🧪 **Sample first** | Bulk AI edits can do 3 spread-out samples first. Check them, then approve the rest (at batch price with Economy). |
+| 🌐 **Web galleries** | Turn picks into a self-contained gallery folder (index.html, grid, full-screen viewer, downloads) in the library, on the NAS or in iCloud Drive. |
+| 🔎 **Search everywhere** | When a search also matches photos in the other library (older shoots on the NAS), a banner offers to switch there. `r5sync search --everywhere` does both at once. |
+| ⬆️ **Update check** | Checks GitHub releases once a day and shows a banner when a new version is out. It never installs anything by itself. |
 | 🎥 **Video** | Clips are imported, shown with poster frames, played inline, and can be trimmed losslessly into a new file. |
 | 🔍 **Zoom** | Pinch, ⌘/⌥-scroll or +/− to zoom, 0 to fit, 1 for 100 %, double-click to toggle, drag to pan. The full-resolution image loads as you zoom in. |
 | 🔌 **MCP server** | `r5sync mcp` exposes import, curation, editing and export as named tools for Claude Desktop, Claude Code and any other MCP client. |
-| 🛡️ **Safe to format** | Each card shows whether every file on it is already on your Mac *and* the NAS, so you know when it's safe to format it in the camera. |
+| 🛡️ **Safe to format** | Each card shows whether every file on it has a copy on your Mac and/or the NAS. **Check copies** then reads every copy back and compares SHA-256 with the card; only after a clean check can you **format the card** from the app (a manifest of what was on it is saved first). |
+| 🚧 **Problem files** | Files that are empty on the card (the camera never finished writing them) or that failed to copy are listed on the card, with the reason and a **Retry failed** button. Empty files are skipped instead of stalling the import. |
+| ⚡ **Overlapped import** | Each photo is copied on to the NAS and gets its thumbnail while the next one downloads, so the library and the backup are ready when the import finishes. |
 | 🔐 **Checksums** | A SHA-256 fingerprint is taken of every file at import. `r5sync verify` re-reads the library (and the NAS copies) to catch silent corruption; backups can be verified as they're copied. |
 | ☁️ **More backups** | Copy the library into Google Drive for desktop, iCloud Drive, Dropbox, an external disk… after each sync. "Edits & exports only" keeps RAW files out of paid cloud storage. |
 | 📸 **Google Photos** | Upload picks or edits straight into a Google Photos album (your own OAuth client; RAWs go up as full-size JPEGs). |
@@ -204,12 +213,26 @@ r5sync paste --from 2026-12-12/Edits/4P0A6014-ai1.jpg --folder 2026-12-12   # sa
 r5sync person 2026-12-12/4P0A6270.CR3 --name Emma   # photos of the same person
 r5sync gphotos --album "Nutcracker 2026" --filter picks
 r5sync ai --small-model claude-haiku-5-5 --limit 20  # captions model, $20/month cap
+r5sync shoots --name                   # Claude names unnamed shoots (≈ $0.01 each)
+r5sync shoots --rename 2026-12-12 --to "Nutcracker dress rehearsal"
+r5sync review                          # picks/hides so far and how many are unreviewed
+r5sync looks 2026-12-12/4P0A6014.CR3 --hint "moodier"   # 3 looks; then --adopt 2 --save-as "Rink mood"
+r5sync edit --preset "Natural pro" --scene 2026-12-12/4P0A6014.CR3   # best frame → whole scene
+r5sync edit --preset "Warm film" --filter picks --sample   # 3 samples now …
+r5sync approve                         # … then the rest (batch price if --economy was given)
+r5sync gallery --filter picks --title "Nutcracker 2026" --to "/Volumes/R5 Sync/Galleries"
+r5sync search "blue dress" --everywhere   # this library + the NAS library
 ```
 
 ### Backup and safety commands
 
 ```sh
-r5sync safe                         # is every file on the card on the Mac and the NAS?
+r5sync safe                         # is every file on the card copied (Mac and/or NAS)?
+r5sync check --card EOS_DIGITAL     # read every copy back and compare SHA-256 with the card
+r5sync format --card EOS_DIGITAL --confirm EOS_DIGITAL   # only after a clean check
+r5sync issues                       # empty-on-card and failed files, with reasons
+r5sync retry                        # copy only what failed
+r5sync update                       # is there a newer release?
 r5sync verify [--nas]               # re-hash the library (and NAS copies) against import fingerprints
 r5sync backup                       # NAS + every extra backup folder, now
 r5sync config --backup-add "~/Library/CloudStorage/GoogleDrive-…/My Drive/R5" --jpegs
@@ -315,8 +338,19 @@ Mac never has to stay awake for it.
 ## Safe to format and checksums
 
 - **Safe to format.** After every scan and sync, each card is compared with the library (and the NAS,
-  if it's connected) by date folder, name and size. The Import page shows *"Safe to format: all 3,618
-  files are on your Mac and the NAS"*, or what's missing. `r5sync safe` prints the same thing.
+  if it's connected) by date folder, name and size. The Import page shows, for example, *"Safe to
+  format: all 3,613 files are copied — 380 on Mac + NAS, 3,233 on the NAS only"*, or what's missing.
+  `r5sync safe` prints the same thing. Files that are 0 bytes on the card itself are listed separately:
+  there's nothing on the card to lose.
+- **Check copies (byte-for-byte).** Name and size can't catch a copy that's the right size but
+  corrupt. **Check copies** reads every Mac and NAS copy and compares its SHA-256 with the fingerprint
+  taken while the file streamed off the card. For older imports without one, it re-reads the card.
+  Expect roughly the time it takes to read everything once from the NAS.
+- **Format card.** Enabled only after a clean check of the same card (less than 6 hours old, with the
+  same file count). You type the card's name to confirm. It saves a manifest (every name, size, date,
+  SHA-256 and where each copy lives) to `.r5sync/cards/`, then erases the card as exFAT with its name
+  kept. It refuses anything that isn't removable external media. Canon still recommends formatting
+  once more in the camera.
 - **Fingerprints.** Every imported file gets a SHA-256 in `.r5sync/checksums.json`. `r5sync verify`
   re-reads every file and reports anything that changed. `--nas` also compares the NAS copies.
 - **Verified backups.** With *Verify every backup copy with checksums* on, each NAS or backup copy is

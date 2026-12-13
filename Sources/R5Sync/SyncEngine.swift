@@ -46,8 +46,8 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
     @Published private(set) var sources: [PhotoSource] = []
     @Published private(set) var stats: [String: SourceStats] = [:]
     @Published private(set) var scanning = false
-    @Published private(set) var syncing = false
-    @Published private(set) var progress = SyncProgress()
+    @Published var syncing = false
+    @Published var progress = SyncProgress()
     @Published private(set) var log: [LogLine] = []
     @Published var destination: URL {
         didSet { if persistSettings { Self.defaults.set(destination.path, forKey: "destination") }; rescan(); onDestinationChanged?(destination) }
@@ -77,7 +77,13 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
     @Published var verifyChecksums = false {
         didSet { if persistSettings { Self.defaults.set(verifyChecksums, forKey: "verifyChecksums") } }
     }
-    private var listings: [String: [RemoteFile]] = [:]
+    var listings: [String: [RemoteFile]] = [:]
+    /// Problem files on the connected cards: empty on the card, or failed to copy (with the reason).
+    @Published var issues: [CardIssue] = []
+    /// Byte-for-byte checks of each card's copies (by source id). Formatting a card requires a clean one.
+    @Published var deepChecks: [String: DeepCheck] = [:]
+    /// When set, a sync only copies these file names (the Retry button).
+    var retryOnly: Set<String>?
     var lastVerify: [String: Any]?
     private var checksumStores: [String: ChecksumStore] = [:]
     func checksums(for root: URL) -> ChecksumStore {
@@ -89,7 +95,7 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
     private(set) var enumeratedLocalDevices = false
     private var startedAt = Date()
     private(set) var lastResult: SyncResult?
-    private(set) var syncRunID = 0
+    var syncRunID = 0
 
     /// Which shots to sync, by capture date. Applies to the UI and to syncs that don't pass their own range.
     @Published var rangePreset: RangePreset {
@@ -134,7 +140,7 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
     private let browser = ICDeviceBrowser()
     private var cameras: [CameraSource] = []
     private var cards: [CardSource] = []
-    private var cancelRequested = false
+    var cancelRequested = false
     private var autoSyncedSources: Set<String> = []
     private var rescanTask: Task<Void, Never>?
 
@@ -315,6 +321,13 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
                 }
             }
             guard !Task.isCancelled else { return }
+            let empties = self.sources.flatMap { src in
+                (self.listings[src.id] ?? []).filter { $0.size == 0 }.map {
+                    CardIssue(name: $0.name, sourceID: src.id, kind: .empty,
+                              detail: "0 bytes on the card — the camera never finished writing it, so there is nothing to recover")
+                }
+            }
+            self.issues = self.issues.filter { $0.kind != .empty } .filter { i in self.sources.contains { $0.id == i.sourceID } } + empties
             self.stats = newStats
             self.scanning = false
             self.maybeAutoSync()
@@ -731,6 +744,7 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
             guard let files = try? await src.listFiles() else { continue }
             for f in files.sorted(by: { ($0.date ?? .distantPast) < ($1.date ?? .distantPast) }) {
                 if f.size == 0 && range.contains(f.date) { if !emptyOnCard.contains(f.name) { emptyOnCard.append(f.name) }; continue }
+                if let only = retryOnly, !only.contains(f.name) { continue }
                 guard range.contains(f.date), let t = plan(f), !reserved.contains(t.path) else { continue }
                 reserved.insert(t.path)
                 items.append(PlanItem(file: f, target: t))
@@ -749,6 +763,20 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
         }
         if items.isEmpty { ok("Everything is already synced."); return SyncResult() }
         info("Syncing \(items.count) file(s), \(fmtBytes(progress.bytesTotal)) → \(syncDest.path)")
+        // Copy each new file on to the NAS while the next one downloads (the post-sync mirror then has little left).
+        var nasFeed: AsyncStream<(URL, String, Int64)>.Continuation?
+        var nasWorker: Task<Int, Never>?
+        if destOverride == nil, nasEnabled, let t = nasTarget, let nasDir = try? await t.resolveFolder(allowUI: false) {
+            let (stream, cont) = AsyncStream<(URL, String, Int64)>.makeStream()
+            nasFeed = cont
+            nasWorker = Task.detached(priority: .utility) {
+                var n = 0
+                for await (src, rel, size) in stream where SyncEngine.copyIfNeeded(src, to: nasDir.appendingPathComponent(rel), size: size) { n += 1 }
+                return n
+            }
+            info("NAS: copying each photo to \(t.label) as it arrives")
+        }
+        defer { nasFeed?.finish() }
 
         var failedNames: [String] = []
         var consecutiveFailures = 0
@@ -765,8 +793,20 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
             progress.index = i + 1
             progress.currentName = item.file.name
             let good = await copy(item, staging: staging)
-            if good { progress.copied += 1; consecutiveFailures = 0 } else {
+            if good {
+                progress.copied += 1; consecutiveFailures = 0
+                issues.removeAll { $0.kind == .failed && $0.name == item.file.name }
+                if destOverride == nil {
+                    let root = destination.standardizedFileURL, target = item.target.standardizedFileURL
+                    let rel = String(target.path.dropFirst(root.path.count + 1))
+                    nasFeed?.yield((target, rel, item.file.size))
+                    Task.detached(priority: .utility) { try? ThumbnailCache.build(root: root, rel: rel) }  // library is ready sooner
+                }
+            } else {
                 progress.failed += 1; failedNames.append(item.file.name); consecutiveFailures += 1
+                let src = sources.first { s in listings[s.id]?.contains { $0.id == item.file.id } == true }?.id ?? ""
+                issues.removeAll { $0.kind == .failed && $0.name == item.file.name }
+                issues.append(CardIssue(name: item.file.name, sourceID: src, kind: .failed, detail: lastCopyError))
             }
             progress.bytesDone += item.file.size
             eventSink?("file", ["index": i + 1, "total": items.count, "name": item.file.name,
@@ -775,6 +815,12 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
                                 "bytes_per_second": Int64(progress.bytesPerSecond)])
         }
 
+        nasFeed?.finish()
+        if let w = nasWorker {
+            progress.phase = "Finishing NAS copies"
+            let n = await w.value
+            if n > 0 { ok("NAS: \(n) file(s) copied during the import") }
+        }
         let p = progress
         let mins = Date().timeIntervalSince(p.started) / 60
         checksums(for: syncDest.standardizedFileURL).save()
@@ -784,6 +830,24 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
         return SyncResult(copied: p.copied, failed: p.failed, failedFiles: failedNames,
                           bytes: p.bytesDone, seconds: Date().timeIntervalSince(p.started),
                           error: abortReason, cancelled: cancelRequested)
+    }
+
+    private var lastCopyError = ""
+
+    /// Copies `src` to `dst` through a temp name unless `dst` already has the same size. Returns true if it copied.
+    nonisolated static func copyIfNeeded(_ src: URL, to dst: URL, size: Int64) -> Bool {
+        let fm = FileManager.default
+        if ((try? fm.attributesOfItem(atPath: dst.path))?[.size] as? NSNumber)?.int64Value == size { return false }
+        do {
+            try fm.createDirectory(at: dst.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let tmp = dst.deletingLastPathComponent().appendingPathComponent(".r5sync-partial-\(UUID().uuidString)")
+            defer { try? fm.removeItem(at: tmp) }
+            try fm.copyItem(at: src, to: tmp)
+            guard ((try? fm.attributesOfItem(atPath: tmp.path))?[.size] as? NSNumber)?.int64Value == size else { return false }
+            if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
+            try fm.moveItem(at: tmp, to: dst)
+            return true
+        } catch { return false }
     }
 
     /// Downloads one file to staging, verifies it, then atomically moves it into place.
@@ -831,6 +895,7 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
             }
         }
         err("\(f.name) failed: \(lastError)")
+        lastCopyError = lastError
         return false
     }
 
@@ -920,6 +985,7 @@ extension SyncEngine {
                 "verify_checksums": verifyChecksums, "notifications": Notifier.enabled,
                 "fingerprints": checksums(for: destination.standardizedFileURL).count,
                 "scanning": scanning, "syncing": syncing, "settled": settled,
+                "issues": issues.map(\.json), "deep_checks": deepChecks.mapValues(\.json),
                 "diagnosis": diagnosis ?? NSNull(), "log_file": SyncEngine.logURL.path]
     }
 

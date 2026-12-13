@@ -8,6 +8,8 @@ struct RemoteFile: Identifiable {
     let name: String
     let size: Int64
     let date: Date?
+    /// Where the file lives when the source is a mounted card (nil for a camera over USB).
+    var localURL: URL? = nil
     /// Copies the file into `dir` as `filename`, returning the URL it was written to.
     let fetch: (_ dir: URL, _ filename: String) async throws -> URL
 }
@@ -181,6 +183,7 @@ final class CardSource: PhotoSource {
                     name: url.lastPathComponent,
                     size: Int64(v.fileSize ?? 0),
                     date: v.creationDate ?? v.contentModificationDate,
+                    localURL: url,
                     fetch: { dir, filename in
                         try await Task.detached {
                             let dest = dir.appendingPathComponent(filename)

@@ -44,17 +44,21 @@ struct AIEditOptions: Codable {
 /// Browsing, curation and post-processing for the synced library. Owns the catalog and runs one job at a time.
 @MainActor
 final class LibraryEngine: ObservableObject {
-    private(set) var catalog: Catalog
-    @Published private(set) var revision = 0            // bumps whenever records change (drives the UI)
-    @Published private(set) var job: LibraryJob?
+    var catalog: Catalog
+    @Published var revision = 0            // bumps whenever records change (drives the UI)
+    @Published var job: LibraryJob?
     @Published private(set) var lastJob: LibraryJob?
     @Published private(set) var lastMessage: String?
-    private var cancelRequested: Bool {
+    var cancelRequested: Bool {
         get { cancelToken.cancelled }
         set { cancelToken.cancelled = newValue }
     }
-    private let cancelToken = CancelToken()
+    let cancelToken = CancelToken()
     weak var log: SyncEngine?
+    /// A bulk AI edit whose sample is done and which waits for your OK before the rest is sent.
+    @Published var pendingBatch: PendingBatch?
+    /// The looks from the last "Try 3 looks" request, for the photo they were made for.
+    @Published var variants: (rel: String, looks: [LookVariant])?
 
     // Settings (shared defaults with the sync engine)
     @Published var autoThumbnails: Bool { didSet { SyncEngine.defaults.set(autoThumbnails, forKey: "autoThumbnails") } }
@@ -163,7 +167,7 @@ final class LibraryEngine: ObservableObject {
 
     // MARK: Job plumbing
 
-    private func begin(_ kind: String, _ title: String, total: Int) -> Bool {
+    func begin(_ kind: String, _ title: String, total: Int) -> Bool {
         guard job == nil else { say("Another library job is running"); return false }
         cancelRequested = false
         job = LibraryJob(kind: kind, title: title, total: total)
@@ -171,7 +175,7 @@ final class LibraryEngine: ObservableObject {
         return true
     }
 
-    private func finish(_ summary: String) {
+    func finish(_ summary: String) {
         if let j = job, Date().timeIntervalSince(j.started) > 20 { Notifier.jobFinished(summary) }
         lastJob = job
         job = nil
@@ -186,7 +190,7 @@ final class LibraryEngine: ObservableObject {
     }
 
     /// Runs `work` over items with limited parallelism, updating job progress.
-    private func forEach<T: Sendable>(_ items: [T], width: Int, name: (T) -> String,
+    func forEach<T: Sendable>(_ items: [T], width: Int, name: (T) -> String,
                                       _ work: @escaping @Sendable (T) async throws -> Void) async {
         let named = items.map { (name($0), $0) }
         let token = cancelToken
@@ -646,6 +650,11 @@ final class LibraryEngine: ObservableObject {
         let root = self.root
         await buildThumbnails(rels: rels)
         let preset = options.preset.flatMap(AISettings.preset(named:))
+        if let saved = preset?.recipe, options.instruction.trimmingCharacters(in: .whitespaces).isEmpty {
+            // A saved look: render it directly (free), keeping each photo's own framing.
+            await applyRecipe(saved, to: rels, source: "preset: \(preset!.name)")
+            return
+        }
         let instruction = [preset?.instruction, options.instruction]
             .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
             .joined(separator: " ")

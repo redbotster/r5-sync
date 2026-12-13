@@ -36,7 +36,12 @@ struct CLI {
       r5sync log      [--json] [-n N]            Recent activity
       r5sync backup   [--json]                   NAS + every extra backup folder now
       r5sync verify   [--nas] [--json]           Re-hash the library (and NAS copies) against import fingerprints
-      r5sync safe     [--json]                   Is every file on the card on the Mac and NAS? (safe to format)
+      r5sync safe     [--json]                   Is every file on the card copied (Mac and/or NAS)?
+      r5sync check    [--card NAME] [--json]     Read every Mac/NAS copy back and compare SHA-256 with the card
+      r5sync format   --card NAME --confirm NAME Erase a card (only after a clean `check`; saves a manifest first)
+      r5sync issues   [--json]                   Files empty on the card, or that failed to copy (with reasons)
+      r5sync retry                               Copy only the files that failed last time
+      r5sync update   [--json]                   Check GitHub for a newer version
       r5sync config   [--json] [--dest PATH] [--by-date | --flat] [--auto-sync on|off]
                       [--range all|last24h|last48h|last7d]
                       [--nas-url smb://host/Share | /Volumes/Share/folder | ""] [--nas on|off]
@@ -47,8 +52,16 @@ struct CLI {
     LIBRARY (browse, curate, edit — originals are never modified)
       r5sync library  [--json]                   Counts: photos, thumbnails, best, picks, hidden, edited
       r5sync photos   [--folder DAY] [--filter all|best|picks|hidden|edited] [--limit N] [--json]
-      r5sync search   QUERY [--folder DAY] [--filter F] [--json]
+      r5sync search   QUERY [--folder DAY] [--filter F] [--everywhere] [--json]
                                                  Searches names, AI captions/keywords, scene tags, notes
+                                                 (--everywhere also searches the NAS library's catalog)
+      r5sync shoots   [--name | --name-all] [--rename DAY --to NAME] [--json]
+                                                 Shoots (consecutive days); Claude can name them
+      r5sync review   [--folder DAY] [--json]    Your picks/hides so far (taste learning) and what's unreviewed
+      r5sync looks    PATH [--hint TEXT] | PATH --adopt N [--save-as NAME]
+                                                 Claude proposes 3 looks; keep one (and save it as a free preset)
+      r5sync approve  [--now] [--discard]        Run (or drop) the rest of a sampled bulk edit (`edit --sample`)
+      r5sync gallery  [TARGETS] [--title T] [--to DIR]  Web gallery folder (index.html); default: picks
       r5sync thumbs   [--force]                  Build thumbnail + preview cache
       r5sync curate   [--folder DAY] [--ai] [--yes]
                                                  Hide blurry/unusable, group bursts, pick best of set
@@ -63,6 +76,8 @@ struct CLI {
                                                  photo's newest edit unless --originals
       r5sync edit     [--prompt "..."] [--preset NAME] [--like PATH] [--economy] [--folder DAY] [--filter F] [--yes] [PATH...]
                                                  AI develop from RAW into new copies in DAY/Edits/
+                                                 --sample: edit 3 first, then `r5sync approve` the rest
+                                                 --scene PATH: edit the scene's best frame, apply to the rest (free)
       r5sync describe [--folder DAY] [--filter F] [PATH...]   AI captions + keywords
       r5sync xmp      [--folder DAY]             Write XMP sidecars (stars, rejects, captions) for Lightroom
       r5sync ask      "PROMPT" [--new]           Tell Claude what to do with the library (tools: search, view,
@@ -150,6 +165,60 @@ struct CLI {
             if json { emit(v) } else { print("\n" + (v["summary"] as? String ?? "done")) }
             let bad = ((v["changed"] as? [Any])?.count ?? 0) + ((v["nas_different"] as? [Any])?.count ?? 0)
             exit(bad > 0 ? 1 : 0)
+
+        case "update":
+            ensureApp()
+            let (_, r) = request("POST", "/update/check")
+            if json { emit(r ?? [:]); exit(0) }
+            if r?["update_available"] as? Bool == true { print("Version \(r?["latest"] ?? "") is available (you have \(r?["current"] ?? "")): \(r?["download"] as? String ?? r?["page"] as? String ?? "")") }
+            else { print("Up to date (\(r?["current"] ?? "")).") }
+            exit(0)
+
+        case "issues":
+            ensureApp()
+            let r = get("/issues") ?? [:]
+            if json { emit(r); exit(0) }
+            let list = r["issues"] as? [[String: Any]] ?? []
+            if list.isEmpty { print("No problem files.") }
+            for i in list { print("\(i["kind"] ?? ""): \(i["name"] ?? "") — \(i["detail"] ?? "")") }
+            exit(0)
+
+        case "retry":
+            ensureApp()
+            let (code, resp) = request("POST", "/retry")
+            if code != 202 { print(resp?["message"] as? String ?? resp?["error"] as? String ?? "Nothing to retry"); exit(code == 409 ? 3 : 0) }
+            print("Retrying \(resp?["files"] ?? 0) file(s) — follow with `r5sync progress`.")
+            exit(0)
+
+        case "check":
+            ensureApp()
+            let card = value("--card")
+            let before = (get("/progress")?["run_id"] as? Int) ?? 0
+            let (code, resp) = request("POST", "/check", body: card.map { ["source": $0] } ?? [:])
+            if code != 202 { fail(resp?["error"] as? String ?? "Couldn't start the check", code: code == 409 ? 3 : 2) }
+            while ((get("/progress")?["run_id"] as? Int) ?? 0) <= before || (get("/progress")?["syncing"] as? Bool) == true {
+                Thread.sleep(forTimeInterval: 3)
+                if !json, let p = get("/progress"), let i = p["index"], let t = p["total"] {
+                    FileHandle.standardError.write(Data("\rChecking \(i)/\(t) · ETA \((p["eta_seconds"] as? Int).map { "\($0 / 60)m" } ?? "…")   ".utf8))
+                }
+            }
+            let v = get("/check" + (card.map { "?source=" + ($0.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? $0) } ?? "")) ?? [:]
+            if json { emit(v) } else {
+                let c = v["check"] as? [String: Any]
+                print("\n" + (c?["summary"] as? String ?? "done"))
+                for k in ["mismatched", "missing", "unreadable"] { for n in (c?[k] as? [String] ?? []).prefix(20) { print("  \(k): \(n)") } }
+                if let b = v["format_blocked"] as? String { print("Format: blocked — \(b)") } else { print("Format: allowed (`r5sync format --card NAME --confirm NAME`)") }
+            }
+            exit((v["check"] as? [String: Any])?["clean"] as? Bool == true ? 0 : 1)
+
+        case "format":
+            ensureApp()
+            guard let card = value("--card"), let confirm = value("--confirm") else {
+                fail("usage: r5sync format --card NAME --confirm NAME   (erases the card; requires a clean `r5sync check`)", code: 64)
+            }
+            let (code, resp) = request("POST", "/format", body: ["source": card, "confirm": confirm])
+            if json { emit(resp ?? [:]) } else { print(resp?["message"] as? String ?? "failed") }
+            exit(code == 200 && resp?["ok"] as? Bool == true ? 0 : 1)
 
         case "safe":
             ensureApp()
@@ -261,7 +330,7 @@ struct CLI {
         case "mcp":
             MCPServer(cli: self).run()
 
-        case "library", "photos", "search", "rate", "paste", "gphotos", "person", "thumbs", "curate", "flag", "export", "edit", "describe", "xmp", "ask", "ai", "presets":
+        case "library", "photos", "search", "rate", "shoots", "review", "looks", "approve", "gallery", "paste", "gphotos", "person", "thumbs", "curate", "flag", "export", "edit", "describe", "xmp", "ask", "ai", "presets":
             ensureApp()
             libraryCommand(cmd)
 
@@ -275,7 +344,7 @@ struct CLI {
     /// Positional args after the command, skipping flags and their values.
     private var positional: [String] {
         let valued: Set<String> = ["--folder", "--filter", "--limit", "--size", "--format", "--prompt", "--preset", "--like",
-                                   "--key", "--model", "--house-style", "--small-model", "--limit", "--from", "--album", "--name", "--backup-add", "--backup-remove", "--verify-checksums", "--notifications", "--add", "--delete", "--timeout", "-n", "--to", "--since", "--until", "--range", "--dest", "--nas-url", "--nas-subpath", "--nas", "--auto-sync"]
+                                   "--key", "--model", "--house-style", "--small-model", "--limit", "--from", "--album", "--name", "--card", "--confirm", "--rename", "--to", "--hint", "--adopt", "--save-as", "--title", "--backup-add", "--backup-remove", "--verify-checksums", "--notifications", "--add", "--delete", "--timeout", "-n", "--to", "--since", "--until", "--range", "--dest", "--nas-url", "--nas-subpath", "--nas", "--auto-sync"]
         var out: [String] = []; var i = 1
         while i < args.count {
             if valued.contains(args[i]) { i += 2; continue }
@@ -369,8 +438,58 @@ struct CLI {
             if let f = value("--folder") { q.append("folder=\(f)") }
             if let f = value("--filter") { q.append("filter=\(f)") }
             if let n = value("--limit") { q.append("limit=\(n)") }
+            if args.contains("--everywhere") { q.append("everywhere=1") }
             guard let obj = get("/library/\(cmd == "search" ? "search" : "photos")?" + q.joined(separator: "&")) else { fail("No response", code: 2) }
             printPhotos(obj); exit(0)
+
+        case "shoots":
+            if args.contains("--name") || args.contains("--name-all") {
+                _ = post("/library/shoots/name", ["all": args.contains("--name-all")]); waitLibraryJob()
+            }
+            if let id = value("--rename") { _ = post("/library/shoots/rename", ["id": id, "name": value("--to") ?? ""]); exit(0) }
+            let list = get("/library/shoots")?["shoots"] as? [[String: Any]] ?? []
+            if json { emit(["shoots": list]); exit(0) }
+            for sh in list { print("\(sh["title"] ?? "")  ·  \(sh["count"] ?? 0) photos  ·  \((sh["folders"] as? [String] ?? []).joined(separator: ", "))") }
+            exit(0)
+
+        case "review":
+            let r = get("/library/review" + (value("--folder").map { "?folder=" + $0 } ?? "")) ?? [:]
+            if json { emit(r); exit(0) }
+            print("Your picks: \(r["picks"] ?? 0), hides: \(r["hides"] ?? 0) (taste learning needs \(r["needed_each"] ?? 8) of each — \((r["taste_active"] as? Bool) == true ? "active" : "not yet"))")
+            print("\(r["unreviewed"] ?? 0) photo(s) not reviewed yet. In the app: Library › Review (P pick, X hide, 1–5 stars; it moves on by itself).")
+            exit(0)
+
+        case "looks":
+            guard let rel = paths.first else { fail("usage: r5sync looks PATH [--hint TEXT] | r5sync looks --adopt N [--save-as NAME]", code: 64) }
+            if let n = value("--adopt").flatMap(Int.init) {
+                var b: [String: Any] = ["index": n - 1]; if let nm = value("--save-as") { b["preset_name"] = nm }
+                let r = post("/library/variants/adopt", b)
+                if json { emit(r) } else { print("Saved edit: \(r["edit"] ?? "-")" + ((r["preset"] as? String).map { " · preset “\($0)”" } ?? "")) }
+                exit(0)
+            }
+            confirmCost(0.08, "3 looks")
+            let r = post("/library/variants", ["path": rel, "hint": value("--hint") ?? ""])
+            if json { emit(r); exit(0) }
+            for l in r["looks"] as? [[String: Any]] ?? [] {
+                print("\(((l["index"] as? Int) ?? 0) + 1). \(l["name"] ?? "") — \(l["summary"] ?? "")\n   \(l["preview"] ?? "")")
+            }
+            print("Keep one: r5sync looks \(rel) --adopt N [--save-as \"My look\"]")
+            exit(0)
+
+        case "approve":
+            if args.contains("--discard") { _ = post("/library/edit/approve", ["discard": true]); print("Discarded."); exit(0) }
+            let p = get("/library/edit/pending")?["pending"] as? [String: Any]
+            guard let p else { print("Nothing waiting for approval."); exit(0) }
+            let usd = p["estimate_usd"] as? Double ?? 0
+            confirmCost(usd, "the remaining \(p["remaining"] ?? 0) AI edits")
+            _ = post("/library/edit/approve", ["economy": !args.contains("--now")]); waitLibraryJob()
+
+        case "gallery":
+            var b = targetBody(paths: paths)
+            if b.isEmpty { b["filter"] = "picks" }
+            b["title"] = value("--title") ?? "Gallery"
+            if let d = value("--to") { b["destination"] = d }
+            _ = post("/library/gallery", b); waitLibraryJob()
 
         case "thumbs":
             _ = post("/library/thumbnails", ["force": args.contains("--force")]); waitLibraryJob()
@@ -452,6 +571,13 @@ struct CLI {
             if let p = value("--preset") { b["preset"] = p }
             if let l = value("--like") { b["reference_path"] = l }
             if args.contains("--economy") { b["economy"] = true }
+            if args.contains("--sample") { b["sample"] = true }
+            if args.contains("--scene") {
+                guard let rel = paths.first else { fail("--scene needs one PATH (any photo in the scene)", code: 64) }
+                var sb: [String: Any] = ["path": rel]; sb["instruction"] = b["instruction"]; sb["preset"] = b["preset"]
+                confirmCost(0.05, "AI editing the scene's best frame")
+                _ = post("/library/edit-scene", sb); waitLibraryJob()
+            }
             if b["instruction"] == nil && b["preset"] == nil && b["reference_path"] == nil {
                 fail("Give --prompt, --preset or --like.", code: 64)
             }
@@ -631,7 +757,8 @@ struct CLI {
     func request(_ method: String, _ path: String, body: [String: Any]? = nil) -> (Int, [String: Any]?) {
         var req = URLRequest(url: URL(string: "http://127.0.0.1:\(ControlServer.port)\(path)")!)
         req.httpMethod = method
-        req.timeoutInterval = 10
+        // Routes that do their work before answering (looks, format, update check) get longer.
+        req.timeoutInterval = ["/library/variants", "/library/variants/adopt", "/format", "/update/check"].contains(path) ? 600 : 10
         if let body { req.httpBody = try? JSONSerialization.data(withJSONObject: body); req.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         let sem = DispatchSemaphore(value: 0)
         var result: (Int, [String: Any]?) = (0, nil)

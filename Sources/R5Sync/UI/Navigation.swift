@@ -38,7 +38,9 @@ final class Navigator: ObservableObject {
     /// Filter inside a shoot (All / Best / Picks / …).
     @Published var scope: LibraryFilter = .all
     /// The photo open in the viewer (nil = grid).
-    @Published var viewer: String?
+    @Published var viewer: String? { didSet { if viewer == nil { reviewList = nil } } }
+    /// Review mode: the unflagged photos being stepped through (P / X / 1–5 move on automatically).
+    @Published var reviewList: [String]?
     @Published var selection = Set<String>()
     @Published var showPalette = false
     @Published var showAssistant = false
@@ -154,7 +156,7 @@ struct Sidebar: View {
         List(selection: Binding<Navigator.Place?>(get: { nav.place }, set: { if let p = $0 { nav.place = p } })) {
             Section {
                 HStack {
-                    Label(engine.syncing ? "Importing…" : "Import", systemImage: engine.sources.isEmpty ? "camera" : "camera.fill")
+                    Label(engine.syncing ? (engine.progress.phase == "Downloading" ? "Importing…" : "Working…") : "Import", systemImage: engine.sources.isEmpty ? "camera" : "camera.fill")
                     Spacer()
                     if engine.syncing {
                         ProgressView(value: Double(engine.progress.index), total: Double(max(engine.progress.total, 1)))
@@ -187,17 +189,76 @@ struct Sidebar: View {
                     }
                 }
             }
-            Section("Shoots") {
-                ForEach(library.catalog.folders, id: \.name) { f in
-                    Label(Self.dayTitle(f.name), systemImage: "calendar")
-                        .badge(library.catalog.records.values.filter { $0.folder == f.name && !$0.isHidden }.count)
-                        .tag(Navigator.Place.shoot(f.name))
-                        .help(f.name)
+            Section {
+                ForEach(shoots) { sh in
+                    if sh.folders.count == 1 {
+                        dayRow(sh.folders[0], title: sh.name ?? Self.dayTitle(sh.folders[0]), subtitle: sh.name == nil ? nil : Self.dayTitle(sh.folders[0]), shoot: sh)
+                    } else {
+                        DisclosureGroup {
+                            ForEach(sh.folders.reversed(), id: \.self) { f in dayRow(f, title: Self.dayTitle(f), subtitle: nil, shoot: sh) }
+                        } label: {
+                            Label { VStack(alignment: .leading, spacing: 0) { Text(sh.title); if sh.name != nil { Text(Shoot.dateLabel(sh.folders)).font(.caption2).foregroundStyle(.secondary) } } }
+                                icon: { Image(systemName: "calendar.badge.clock") }
+                                .contextMenu { shootMenu(sh) }
+                        }
+                    }
+                }
+            } header: {
+                HStack {
+                    Text("Shoots")
+                    Spacer()
+                    if shoots.contains(where: { $0.name == nil }) && ClaudeClient.isConfigured {
+                        Button { Task { await library.nameShoots() } } label: { Image(systemName: "sparkles") }
+                            .buttonStyle(.borderless).disabled(library.busy)
+                            .help("Name shoots with Claude (≈ $0.01 each), e.g. “Nutcracker dress rehearsal”")
+                    }
                 }
             }
         }
         .listStyle(.sidebar)
-        .safeAreaInset(edge: .bottom) { activity }
+        .safeAreaInset(edge: .bottom) { VStack(spacing: 0) { updateBanner; activity } }
+        .alert("Rename shoot", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+            TextField("Name", text: $newName)
+            Button("Save") { if let r = renaming { library.renameShoot(r.id, to: newName) }; renaming = nil }
+            Button("Use dates", role: .destructive) { if let r = renaming { library.renameShoot(r.id, to: nil) }; renaming = nil }
+            Button("Cancel", role: .cancel) { renaming = nil }
+        }
+    }
+
+    @State private var renaming: Shoot?
+    @State private var newName = ""
+    @ObservedObject private var updater = Updater.shared
+    private var shoots: [Shoot] { _ = library.revision; return library.shoots }
+
+    private func dayRow(_ folder: String, title: String, subtitle: String?, shoot: Shoot) -> some View {
+        Label {
+            VStack(alignment: .leading, spacing: 0) {
+                Text(title).lineLimit(1)
+                if let subtitle { Text(subtitle).font(.caption2).foregroundStyle(.secondary) }
+            }
+        } icon: { Image(systemName: "calendar") }
+            .badge(library.catalog.records.values.filter { $0.folder == folder && !$0.isHidden }.count)
+            .tag(Navigator.Place.shoot(folder))
+            .help(folder)
+            .contextMenu { shootMenu(shoot) }
+    }
+
+    @ViewBuilder private func shootMenu(_ sh: Shoot) -> some View {
+        Button("Rename Shoot…") { newName = sh.name ?? ""; renaming = sh }
+        Button("Name Unnamed Shoots with Claude") { Task { await library.nameShoots() } }
+            .disabled(library.busy || !ClaudeClient.isConfigured)
+    }
+
+    @ViewBuilder private var updateBanner: some View {
+        if updater.updateAvailable, let l = updater.latest {
+            HStack {
+                Image(systemName: "arrow.down.circle.fill").foregroundStyle(Color.accentColor)
+                Text("R5 Sync \(l.version) is available").font(.caption)
+                Spacer()
+                Button("Get it") { updater.openDownload() }.controlSize(.small)
+            }
+            .padding(10).background(.bar)
+        }
     }
 
     private func row(_ f: LibraryFilter, _ title: String, _ icon: String) -> some View {
@@ -218,7 +279,7 @@ struct Sidebar: View {
             .padding(10).background(.bar)
         } else if engine.syncing {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Importing \(engine.progress.index) of \(engine.progress.total)").font(.caption)
+                Text("\(engine.progress.phase == "Downloading" ? "Importing" : engine.progress.phase) \(engine.progress.index) of \(engine.progress.total)").font(.caption).lineLimit(1)
                 ProgressView(value: Double(engine.progress.index), total: Double(max(engine.progress.total, 1))).controlSize(.small)
             }
             .padding(10).background(.bar)

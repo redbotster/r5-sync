@@ -6,6 +6,7 @@ struct StylePreset: Codable, Identifiable, Equatable {
     var instruction: String
     var referencePath: String?   // library-relative path of a photo whose look to match
     var builtIn = false
+    var recipe: EditRecipe? = nil // a saved look (from the variants gallery): applied directly, free, no Claude call
     var id: String { name }
 }
 
