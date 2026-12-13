@@ -74,6 +74,9 @@ struct CLI {
                       [--folder DAY] [--filter F] [PATH...]
                                                  Copies into DAY/Exports/<size>px/ (or --to DIR); uses each
                                                  photo's newest edit unless --originals
+      r5sync enhance  [--cloud] [--strength auto|light|medium|strong] [--fast] [--faces] [--no-ai|--no-plan|--no-check]
+                      [--no-look] [--raw] [--folder DAY] [--filter F] [--yes] [PATH...]   restoration pass → Edits/
+      r5sync models   [--download|--remove] [--token TOKEN|-] [--cloud-model owner/name]   Enhance models & cloud token
       r5sync edit     [--prompt "..."] [--preset NAME] [--like PATH] [--economy] [--folder DAY] [--filter F] [--yes] [PATH...]
                                                  AI develop from RAW into new copies in DAY/Edits/
                                                  --sample: edit 3 first, then `r5sync approve` the rest
@@ -330,7 +333,7 @@ struct CLI {
         case "mcp":
             MCPServer(cli: self).run()
 
-        case "library", "photos", "search", "rate", "shoots", "review", "looks", "approve", "gallery", "paste", "gphotos", "person", "thumbs", "curate", "flag", "export", "edit", "describe", "xmp", "ask", "ai", "presets":
+        case "library", "photos", "search", "rate", "shoots", "review", "looks", "approve", "gallery", "paste", "gphotos", "person", "thumbs", "curate", "flag", "export", "edit", "enhance", "models", "describe", "xmp", "ask", "ai", "presets":
             ensureApp()
             libraryCommand(cmd)
 
@@ -344,7 +347,7 @@ struct CLI {
     /// Positional args after the command, skipping flags and their values.
     private var positional: [String] {
         let valued: Set<String> = ["--folder", "--filter", "--limit", "--size", "--format", "--prompt", "--preset", "--like",
-                                   "--key", "--model", "--house-style", "--small-model", "--limit", "--from", "--album", "--name", "--card", "--confirm", "--rename", "--to", "--hint", "--adopt", "--save-as", "--title", "--backup-add", "--backup-remove", "--verify-checksums", "--notifications", "--add", "--delete", "--timeout", "-n", "--to", "--since", "--until", "--range", "--dest", "--nas-url", "--nas-subpath", "--nas", "--auto-sync"]
+                                   "--key", "--model", "--house-style", "--small-model", "--limit", "--from", "--album", "--name", "--card", "--confirm", "--rename", "--to", "--hint", "--adopt", "--save-as", "--title", "--backup-add", "--backup-remove", "--verify-checksums", "--notifications", "--add", "--delete", "--timeout", "-n", "--to", "--since", "--until", "--range", "--dest", "--nas-url", "--nas-subpath", "--nas", "--auto-sync", "--strength", "--token", "--cloud-model"]
         var out: [String] = []; var i = 1
         while i < args.count {
             if valued.contains(args[i]) { i += 2; continue }
@@ -585,6 +588,47 @@ struct CLI {
             confirmCost(post("/library/estimate", b)["usd"] as? Double ?? 0, "AI editing")
             _ = post("/library/edit", b); waitLibraryJob()
 
+        case "enhance":
+            // Final restoration pass (noise cleanup, sharpening, faces) → new copies in Edits/.
+            var b = targetBody(paths: paths)
+            if b["paths"] == nil && b["folder"] == nil && b["filter"] == nil { fail("Say which photos: PATH..., --folder or --filter.", code: 64) }
+            b["provider"] = args.contains("--cloud") ? "cloud" : "mac"
+            if let st = value("--strength") { b["strength"] = st }
+            if args.contains("--fast") { b["quality"] = "fast" }
+            if args.contains("--faces") { b["faces"] = true }
+            if args.contains("--no-ai") { b["plan"] = false; b["check"] = false }
+            if args.contains("--no-plan") { b["plan"] = false }
+            if args.contains("--no-check") { b["check"] = false }
+            if args.contains("--no-look") { b["look"] = false }
+            if args.contains("--raw") { b["from_raw"] = true }
+            var est = b; est["estimate_only"] = true
+            let e = post("/library/enhance", est)
+            if !json {
+                let n = e["photos"] as? Int ?? 0, secs = e["seconds_each"] as? Int ?? 0
+                print("Enhancing \(n) photo(s): about \(max(1, n * secs / 60)) min" + String(format: ", ≈ $%.2f", e["estimated_usd"] as? Double ?? 0))
+            }
+            confirmCost(e["estimated_usd"] as? Double ?? 0, "Enhancing")
+            _ = post("/library/enhance", b); waitLibraryJob()
+
+        case "models":
+            if args.contains("--download") {
+                let r = request("POST", "/library/enhance/models", body: ["faces": true]); emitOrPrint(r.1 ?? [:]) { "Installed: \(($0["installed"] as? [String] ?? []).joined(separator: ", "))" }
+            } else if args.contains("--remove") {
+                _ = post("/library/enhance/models", ["remove": true]); print("Removed.")
+            } else {
+                if let t = value("--token") {
+                    let tok = t == "-" ? (readLine() ?? "") : t
+                    _ = post("/config/enhance", ["replicate_token": tok]); print(tok.isEmpty ? "Token removed." : "Token saved.")
+                }
+                if let m = value("--cloud-model") { _ = post("/config/enhance", ["cloud_model": m]) }
+                let m = get("/library/enhance/models") ?? [:]
+                emitOrPrint(m) { m in
+                    "Models: \((m["installed"] as? [String] ?? []).joined(separator: ", ").ifEmpty("none (downloaded on first use)"))\n"
+                    + "Cloud: \((m["cloud_configured"] as? Bool ?? false) ? "configured" : "no token") · model \(m["cloud_model"] ?? "")"
+                }
+            }
+            exit(0)
+
         case "describe":
             let b = targetBody(paths: paths)
             if b.isEmpty { fail("Say which photos: PATH..., --folder or --filter.", code: 64) }
@@ -772,6 +816,10 @@ struct CLI {
         return result
     }
 
+    private func emitOrPrint(_ obj: [String: Any], _ text: ([String: Any]) -> String) {
+        if json { emit(obj) } else { print(text(obj)) }
+    }
+
     private func emit(_ obj: [String: Any]) {
         if let data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
            let s = String(data: data, encoding: .utf8) { print(s) }
@@ -781,4 +829,9 @@ struct CLI {
         if json { emit(["type": "error", "error": msg]) } else { FileHandle.standardError.write(Data((msg + "\n").utf8)) }
         exit(code)
     }
+}
+
+
+extension String {
+    func ifEmpty(_ alt: String) -> String { isEmpty ? alt : self }
 }

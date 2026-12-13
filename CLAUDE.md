@@ -96,3 +96,16 @@ r5sync gallery --filter picks --title T [--to DIR];  r5sync update
   `POST /library/gallery {"title","destination",targets}`, `GET /update`, `POST /update/check`.
 - The MCP server deliberately has no format tool: formatting is for the person, in the app or CLI.
 - Presets saved from looks carry a `recipe`; applying one is free (no Claude call).
+
+## Enhance (restoration)
+```sh
+r5sync enhance [--cloud] [--strength auto|light|medium|strong] [--fast] [--faces] [--no-ai|--no-plan|--no-check] [--raw] TARGETS [--yes]
+r5sync models [--download|--remove] [--token -] [--cloud-model owner/name]
+```
+- API: `POST /library/enhance {targets, provider:"mac"|"cloud", strength, quality:"best"|"fast", faces, plan, check, look,
+  from_raw, estimate_only}`, `GET|POST /library/enhance/models`, `POST /config/enhance {"replicate_token","cloud_model"}`.
+  MCP tool `enhance_photos`. Output: `DAY/Edits/<name>-enhancedN.jpg` + sidecar (`kind:"enhance"`, plan, check).
+- On this Mac ≈ 2 min/45 MP photo (best) on the 2019 Intel MacBook; runs as a library job (poll `GET /library`).
+- Models (Core ML) come from the GitHub release `models-v1`; rebuild with `tools/convert_models.py`.
+- Enhance edits have no re-renderable recipe (the restoration isn't a slider); the viewer hides the slider panel for them.
+- `POST /ai/ui {"sheet":"enhance"|"edit"|"none"}` opens or closes the viewer's sheets (for screenshots).

@@ -800,6 +800,7 @@ final class LibraryEngine: ObservableObject {
         let url = root.appendingPathComponent(editRel).deletingPathExtension().appendingPathExtension("json")
         guard let d = try? Data(contentsOf: url),
               let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+              o["kind"] as? String != "enhance",
               let r = o["recipe"], let rd = try? JSONSerialization.data(withJSONObject: r) else { return nil }
         return try? JSONDecoder().decode(EditRecipe.self, from: rd)
     }

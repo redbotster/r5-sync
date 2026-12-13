@@ -74,6 +74,13 @@ struct MCPServer {
          "inputSchema": obj(["folder": ["type": "string"]])],
         ["name": "search_everywhere", "description": "Search this library and the NAS library (older shoots) by captions, keywords, notes, names.",
          "inputSchema": obj(["query": ["type": "string"]], ["query"])],
+        ["name": "enhance_photos", "description": "Final restoration pass → new copies in Edits/: denoise and gentle sharpening (Real-ESRGAN), optional face repair (GFPGAN). provider 'mac' (free, private, ~2 min/photo on an Intel Mac; 'fast' quality ~4× quicker) or 'cloud' (Replicate, ≈ $0.01/photo, needs a token). Claude plans each photo (skips unrecoverable ones) and checks the result (keep/soften/reject). Set estimate_only to get time and cost first. Poll library_status until the job ends.",
+         "inputSchema": obj(["paths": ["type": "array", "items": ["type": "string"]], "folder": ["type": "string"], "filter": ["type": "string"],
+                             "provider": ["type": "string", "enum": ["mac", "cloud"]],
+                             "strength": ["type": "string", "enum": ["auto", "light", "medium", "strong"]],
+                             "quality": ["type": "string", "enum": ["best", "fast"]], "faces": ["type": "boolean"],
+                             "plan": ["type": "boolean"], "check": ["type": "boolean"], "look": ["type": "boolean"],
+                             "from_raw": ["type": "boolean"], "estimate_only": ["type": "boolean"]])],
         ["name": "ai_edit_scene", "description": "Claude edits the best frame of the photo's scene; its look is applied to the rest of the scene for free.",
          "inputSchema": obj(["path": ["type": "string"], "instruction": ["type": "string"], "preset": ["type": "string"]], ["path"])],
         ["name": "make_looks", "description": "Claude proposes 3 different looks for one photo (≈ $0.05); returns names, summaries and preview JPEG paths. Then adopt_look keeps one.",
@@ -198,6 +205,7 @@ struct MCPServer {
             let q = (a["query"] as? String ?? "").addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""
             return get("/library/search?everywhere=1&limit=100&q=" + q)
         case "ai_edit_scene": return post("/library/edit-scene", a)
+        case "enhance_photos": return post("/library/enhance", a)
         case "make_looks": return post("/library/variants", a)
         case "adopt_look": return post("/library/variants/adopt", a)
         case "ai_edit_sample": var b = a; b["sample"] = true; return post("/library/edit", b)

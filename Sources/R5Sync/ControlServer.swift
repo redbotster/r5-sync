@@ -240,6 +240,21 @@ final class ControlServer {
 
 extension ControlServer {
     /// Resolves the photos a request targets: {"paths": [...]} or {"folder": "2026-12-12", "filter": "picks"}.
+    static func enhanceOptions(_ obj: [String: Any]) -> EnhanceOptions {
+        var o = EnhanceOptions()
+        if let p = (obj["provider"] as? String).flatMap(EnhanceOptions.Provider.init(rawValue:)) { o.provider = p }
+        if let s = (obj["strength"] as? String).flatMap(EnhanceOptions.Strength.init(rawValue:)) { o.strength = s }
+        if let q = (obj["quality"] as? String).flatMap(EnhanceOptions.Quality.init(rawValue:)) { o.quality = q }
+        if let f = obj["faces"] as? Bool { o.faces = f }
+        if let v = obj["plan"] as? Bool { o.plan = v }
+        if let v = obj["check"] as? Bool { o.check = v }
+        if let v = obj["look"] as? Bool { o.look = v }
+        if let u = obj["upscale"] as? Int { o.upscale = u == 2 ? 2 : 1 }
+        if let v = obj["from_raw"] as? Bool { o.fromRAW = v }
+        if let f = (obj["format"] as? String).flatMap(OutputFormat.init(rawValue:)) { o.format = f }
+        return o
+    }
+
     private func targets(_ obj: [String: Any]) -> [String] {
         if let paths = obj["paths"] as? [String], !paths.isEmpty { return paths.filter { library.catalog[$0] != nil } }
         let filter = LibraryFilter(rawValue: obj["filter"] as? String ?? "all") ?? .all
@@ -317,6 +332,40 @@ extension ControlServer {
             Task { await library.aiEdit(rels: rels, options: o) }
             return (202, ["started": true, "photos": rels.count,
                           "estimated_usd": (library.aiEditEstimate(count: rels.count, economy: o.economy) * 100).rounded() / 100, "economy": o.economy])
+        case ("POST", "/library/enhance"):
+            // Final restoration pass → new copies in Edits/. Body: targets + {"provider":"mac"|"cloud",
+            // "strength":"auto|light|medium|strong","quality":"best|fast","faces":bool,"plan":bool,"check":bool,"look":bool,"upscale":1|2}
+            if library.busy { return busy }
+            let rels = targets(obj)
+            if rels.isEmpty { return (400, ["error": "No photos matched"]) }
+            let o = Self.enhanceOptions(obj)
+            if o.provider == .cloud && !CloudRestore.isConfigured { return (400, ["error": "No Replicate API token (Settings → AI, or REPLICATE_API_TOKEN)"]) }
+            let est = library.enhanceEstimate(count: rels.count, options: o)
+            if obj["estimate_only"] as? Bool == true {
+                return (200, ["photos": rels.count, "estimated_usd": (est.usd * 100).rounded() / 100,
+                              "seconds_each": Int(est.secondsEach), "download_bytes": est.downloadBytes])
+            }
+            Task { await library.enhance(rels: rels, options: o) }
+            return (202, ["started": true, "photos": rels.count, "estimated_usd": (est.usd * 100).rounded() / 100,
+                          "seconds_each": Int(est.secondsEach), "download_bytes": est.downloadBytes])
+        case ("POST", "/config/enhance"):
+            if let t = obj["replicate_token"] as? String { _ = CloudRestore.setToken(t.isEmpty ? nil : t) }
+            if let m = obj["cloud_model"] as? String, m.contains("/") { SyncEngine.defaults.set(m, forKey: "cloudRestoreModel") }
+            return (200, ["cloud_configured": CloudRestore.isConfigured, "cloud_model": CloudRestore.model])
+        case ("GET", "/library/enhance/models"):
+            let m = RestoreModels.shared
+            return (200, ["installed": m.installed, "bytes_on_disk": m.bytesOnDisk, "folder": m.dir.path,
+                          "available": RestoreModels.catalog.keys.sorted(), "cloud_configured": CloudRestore.isConfigured,
+                          "cloud_model": CloudRestore.model])
+        case ("POST", "/library/enhance/models"):
+            if obj["remove"] as? Bool == true { RestoreModels.shared.remove(); return (200, ["removed": true]) }
+            let names = (obj["faces"] as? Bool == true) ? RestoreModels.catalog.keys.sorted() : RestoreModels.restoreNames
+            return (202, DeferredReply {
+                do {
+                    let lib = self.library; try await RestoreModels.shared.ensure(names) { msg in await MainActor.run { lib.say(msg) } }
+                    return (200, ["installed": RestoreModels.shared.installed])
+                } catch { return (500, ["error": error.localizedDescription]) }
+            })
         case ("POST", "/library/render"):
             // Apply an explicit develop recipe (no AI, free) into a new copy in Edits/.
             guard let rel = obj["path"] as? String, library.catalog[rel] != nil else { return (400, ["error": "path must be a library photo"]) }
@@ -510,6 +559,7 @@ extension ControlServer {
             if let c = obj["compare"] as? [String] { NotificationCenter.default.post(name: .r5OpenPhoto, object: c) }
             // Viewer: {"zoom":"actual"|"fit"|"in"|"out"}, {"step":1|-1}
             if let z = obj["zoom"] as? String { NotificationCenter.default.post(name: .r5ViewerCommand, object: "zoom:" + z) }
+            if let sh = obj["sheet"] as? String { NotificationCenter.default.post(name: .r5ViewerCommand, object: "sheet:" + sh) }
             if let st = obj["step"] as? Int { NotificationCenter.default.post(name: .r5ViewerCommand, object: "step:\(st)") }
             if let st = obj["stack"] as? Bool { SyncEngine.defaults.set(st, forKey: "stackBursts") }
             if let path = obj["snapshot"] as? String {

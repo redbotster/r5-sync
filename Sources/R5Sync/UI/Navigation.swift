@@ -469,7 +469,7 @@ struct ShortcutsSheet: View {
                   ("⌘Z  ⇧⌘Z", "Undo / redo flags and ratings"),
                   ("+  −", "Bigger / smaller thumbnails"), ("⌘-click, ⇧-click", "Multi-select"), ("Esc", "Clear selection")]),
         ("Viewer", [("← →  or  ↑ ↓", "Previous / next photo"), ("P  X", "Pick or hide, then next"), ("U", "Back to automatic"),
-                    ("1 … 5,  0", "Star rating, clear rating"), ("E", "AI edit"),
+                    ("1 … 5,  0", "Star rating, clear rating"), ("E", "AI edit"), ("H", "Enhance (restore)"),
                     ("\\ (hold)", "Before: show the original while viewing an edit"), ("Y", "Before / after side by side"),
                     ("Esc / Space", "Back to the grid"), ("+  −  Z", "Zoom in, out, toggle fit / actual pixels"),
                     ("Pinch, ⌘/⌥-scroll, double-click", "Zoom with the mouse"), ("Drag", "Pan when zoomed")]),

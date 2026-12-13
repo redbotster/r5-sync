@@ -12,6 +12,7 @@ struct PhotoViewer: View {
     @State private var recipe: EditRecipe?
     @State private var rendering = false
     @State private var showEdit = false
+    @State private var showEnhance = false
     @StateObject private var zoom = ZoomState()
     @StateObject private var zoomBefore = ZoomState()
     @State private var link = ZoomLink()
@@ -73,6 +74,9 @@ struct PhotoViewer: View {
             case "zoom:in": zoom.zoomIn()
             case "zoom:out": zoom.zoomOut()
             case let c where c.hasPrefix("step:"): step(Int(c.dropFirst(5)) ?? 1)
+            case "sheet:enhance": showEnhance = true
+            case "sheet:edit": showEdit = true
+            case "sheet:none": showEnhance = false; showEdit = false
             default: break
             }
         }
@@ -96,6 +100,7 @@ struct PhotoViewer: View {
             peek = false
         }
         .sheet(isPresented: $showEdit) { AIEditSheet(targets: [current]) }
+        .sheet(isPresented: $showEnhance) { EnhanceSheet(targets: [current]) }
     }
 
     private func tag(_ t: String) -> some View {
@@ -183,6 +188,7 @@ struct PhotoViewer: View {
             case "f": zoom.fit()
             case "z": zoom.toggle()
             case "e": showEdit = true
+            case "h": showEnhance = true
             default: return e
             }
             return nil
@@ -243,6 +249,9 @@ struct PhotoViewer: View {
                             ForEach(r.edits, id: \.self) { e in versionRow(URL(fileURLWithPath: e).lastPathComponent, e) }
                             Button { showEdit = true } label: { Label("New AI edit…", systemImage: "wand.and.stars") }
                                 .disabled(library.busy)
+                            Button { showEnhance = true } label: { Label("Enhance (restore)…", systemImage: "sparkles.rectangle.stack") }
+                                .disabled(library.busy)
+                                .help("Final restoration pass: noise cleanup, sharpening, face repair (H)")
                         }.frame(maxWidth: .infinity, alignment: .leading)
                     }
                     if showing != nil, recipe != nil { recipeEditor }
@@ -283,6 +292,7 @@ struct PhotoViewer: View {
         let url = library.root.appendingPathComponent(rel).deletingPathExtension().appendingPathExtension("json")
         guard let d = try? Data(contentsOf: url),
               let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
+              o["kind"] as? String != "enhance",   // re-rendering would drop the restoration
               let r = o["recipe"], let rd = try? JSONSerialization.data(withJSONObject: r) else { return nil }
         return try? JSONDecoder().decode(EditRecipe.self, from: rd)
     }
@@ -617,6 +627,7 @@ struct AISettingsView: View {
                     }
                     .onChange(of: smallModel) { SyncEngine.defaults.set(smallModel, forKey: "aiSmallModel") }
                 }
+                EnhanceSettingsSection()
                 Section("Spending") {
                     LabeledContent("This month", value: String(format: "$%.2f", Spend.thisMonth))
                     let months = Spend.ledger.sorted { $0.key > $1.key }.prefix(6)

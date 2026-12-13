@@ -126,6 +126,7 @@ struct LibraryView: View {
     @State private var expanded: Set<String> = []     // "folder#group" stacks the user opened
     @State private var anchor: String?
     @State private var showEdit = false
+    @State private var showEnhance = false
     @State private var showExport = false
     @State private var confirmAICurate = false
     enum AlbumTarget: Identifiable { case photos, nas, google; var id: Self { self } }
@@ -235,6 +236,7 @@ struct LibraryView: View {
         .toolbar { toolbar(list) }
         .searchable(text: $nav.query, placement: .toolbar, prompt: "Search captions, tags, notes, names")
         .sheet(isPresented: $showEdit) { AIEditSheet(targets: targetRels(list)) }
+        .sheet(isPresented: $showEnhance) { EnhanceSheet(targets: targetRels(list)) }
         .sheet(isPresented: $showExport) { ExportSheet(targets: targetRels(list)) }
         .sheet(item: $looksFor) { t in LooksSheet(rel: t.rel) }
         .sheet(isPresented: $showGallery) { GallerySheet(targets: targetRels(list), defaultTitle: defaultAlbumName.replacingOccurrences(of: "R5 ", with: "")) }
@@ -418,9 +420,12 @@ struct LibraryView: View {
                     .disabled(!list.contains { $0.flag == .none && !$0.isVideo })
                     .help("Step through photos you haven't decided on: P pick, X hide, 1–5 stars — it moves on by itself. Teaches curation your taste.")
             }
-            Button { showEdit = true } label: { Label("AI Edit", systemImage: "wand.and.stars") }
+            Menu {
+                Button("AI Edit…") { showEdit = true }
+                Button("Enhance (restore)…") { showEnhance = true }
+            } label: { Label("AI Edit", systemImage: "wand.and.stars") } primaryAction: { showEdit = true }
                 .disabled(library.busy || list.isEmpty)
-                .help("AI-develop the selection (or everything shown) into new copies")
+                .help("AI-develop the selection (or everything shown) into new copies · menu: Enhance (noise cleanup, face repair)")
             Menu {
                 Button("Export smaller copies…") { showExport = true }
                 Button("Make web gallery…") { showGallery = true }
@@ -670,6 +675,7 @@ struct LibraryView: View {
         }
         Divider()
         Button("AI Edit…") { nav.selection = Set(targets); showEdit = true }
+        Button("Enhance (restore)…") { nav.selection = Set(targets); showEnhance = true }
         if targets.count == 1 && !r.isVideo {
             if r.scene != nil {
                 Button("AI Edit This Scene (best frame → all, ≈ $0.05)") {

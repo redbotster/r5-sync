@@ -237,3 +237,22 @@ import CoreImage
         #expect(again["2026-12-12/8.CR3"] == nil)
     }
 }
+
+@Suite struct EnhanceTests {
+    @Test func similarityRecoversAKnownTransform() throws {
+        let t = CGAffineTransform(rotationAngle: 0.3).scaledBy(x: 1.7, y: 1.7).concatenating(CGAffineTransform(translationX: 40, y: -12))
+        let src = [CGPoint(x: 10, y: 20), CGPoint(x: 80, y: 22), CGPoint(x: 45, y: 60), CGPoint(x: 20, y: 90), CGPoint(x: 75, y: 92)]
+        let dst = src.map { $0.applying(t) }
+        let m = try #require(FaceRestorer.similarity(from: src, to: dst))
+        for (p, q) in zip(src, dst) {
+            let r = p.applying(m)
+            #expect(abs(r.x - q.x) < 1e-6 && abs(r.y - q.y) < 1e-6)
+        }
+    }
+
+    @Test func modelCatalogIsComplete() {
+        for n in RestoreModels.restoreNames + ["R5Faces"] { #expect(RestoreModels.catalog[n] != nil) }
+        var o = EnhanceOptions(); o.faces = true; o.strength = .strong
+        #expect(LibraryEngine.enhanceModelNames(o, strength: nil) == ["R5Restore-Strong", "R5Faces"])
+    }
+}

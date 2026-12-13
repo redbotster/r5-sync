@@ -55,6 +55,7 @@ a warm film look and export them at 2048 px"*.
 | 🖼️ **Instant thumbnails** | Built from the full-size JPEG embedded in each RAW (≈ 0.1 s per photo, no RAW decode). You browse previews while every edit and export works from the original file. |
 | 🧹 **Auto-curation (free, on-device)** | Hides blurry and unusable frames, groups bursts and similar shots into moments, and picks the best of each and the best of the shoot. Runs after every sync; nothing is deleted, and your own flags always win. |
 | ✨ **AI editing** | Claude looks at a photo and sets develop sliders; R5 Sync renders a **new copy** from the RAW. Style presets, "match this photo's look", batch consistency, and editable recipes. |
+| 🪄 **Enhance (restore)** | A final pass that cleans up high-ISO noise, sharpens gently and optionally repairs small faces. Runs **free on your Mac** (Core ML) or in the **cloud** (Replicate, ≈ $0.01/photo). Claude plans each photo, skips unrecoverable ones, and checks the result before it's kept. |
 | 💬 **Ask Claude** | Plain-English requests over your library: search, look, flag, edit, export, caption. |
 | 📤 **Exports and sharing** | Smaller copies (1080 / 2048 / 3840 px / full, JPEG or HEIC) in a nested `Exports/<size>px/` folder or any folder you choose, using each photo's edited version when it has one. Plus *Add to Photos album*, *Copy to NAS album*, and AirDrop / Messages / Mail. |
 | 📚 **Shoots** | Consecutive days are grouped into one shoot in the sidebar (a weekend competition, a trip). Claude names them ("Nutcracker dress rehearsal") for about a cent each, or rename them yourself. |
@@ -430,6 +431,47 @@ Claude (and you) actually saw.
 ```sh
 r5sync edit --filter picks --preset "Stage / concert light" --yes     # 66 photos ≈ $1.35
 r5sync export --filter picks --size full --to ~/Pictures/Nutcracker  # uses the edited versions
+```
+
+## Enhance (restoration)
+
+A last sweep for photos you're keeping: open a photo and click **Enhance (restore)…** (or press `H`),
+or pick it from the **AI Edit** toolbar menu or a right-click. It writes a new copy,
+`Edits/<name>-enhanced<N>.jpg`, plus a JSON sidecar. The original is never touched.
+
+1. **Plan (Claude, optional).** Claude looks at the photo and a 100% crop, then picks the noise-cleanup
+   strength, decides whether faces need repair and suggests small tone fixes. If the photo has motion blur or
+   missed focus, it skips it, because no tool can recover those without inventing detail.
+2. **Restore.** Noise cleanup and sharpening (Real-ESRGAN, at three strengths), then optional face repair
+   (GFPGAN) on faces that are small or soft. Large, sharp faces are left alone.
+3. **Check (Claude, optional).** Claude compares before and after, as whole frames and 100% crops. It
+   keeps the result, blends it 50/50 if it looks overdone, or rejects it.
+
+| | On this Mac | Cloud (Replicate) |
+|---|---|---|
+| Cost | Free (plus ≈ $0.04 per photo for Claude's plan and check) | ≈ $0.01 per photo, plus Claude's plan and check |
+| Privacy | Photos never leave the Mac | The photo is uploaded to Replicate |
+| Speed (45 MP) | ≈ 2 min per photo, *Best*; ≈ 1 min, *Fast*. Measured on a 2019 Intel MacBook Pro; Apple Silicon is much faster. | ≈ 10–30 s per photo |
+| Detail | Full resolution | Restored at 2048 px, then scaled back to full size |
+
+By default it starts from the camera's own full-size JPEG, so colors match what you saw. Tick
+*Start from the RAW* for more highlight room.
+
+**Models.** About 80 MB, downloaded on first use from this repo's `models-v1` release and verified by
+SHA-256, then stored in `~/Library/Application Support/R5Sync/Models`. Manage them in
+**Settings → AI → Enhance**, or with `r5sync models --download | --remove`. `tools/convert_models.py`
+rebuilds them from the original weights. Licenses: Real-ESRGAN is BSD-3-Clause. GFPGAN is Apache-2.0, but
+parts of its face model come from NVIDIA StyleGAN2 and are **for non-commercial use only**. Face repair is
+off by default.
+
+**Cloud.** Add a Replicate API token in **Settings → AI → Enhance**, run `r5sync models --token -`, or
+set `REPLICATE_API_TOKEN`. The default model is `nightmareai/real-esrgan`; change it with
+`--cloud-model owner/name`.
+
+```sh
+r5sync enhance --filter picks --faces --yes          # every pick, on this Mac, Claude plans and checks
+r5sync enhance --fast --no-ai 2026-12-12/4P0A6014.CR3 # quick, no Claude
+r5sync enhance --cloud --strength medium PATH...     # in the cloud
 ```
 
 ## MCP server
