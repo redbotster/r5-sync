@@ -42,6 +42,12 @@ struct AIEditOptions: Codable {
 }
 
 /// Browsing, curation and post-processing for the synced library. Owns the catalog and runs one job at a time.
+/// The running library job's progress, published separately so only progress views redraw on each tick.
+@MainActor
+final class JobMonitor: ObservableObject {
+    @Published var job: LibraryJob?
+}
+
 @MainActor
 final class LibraryEngine: ObservableObject {
     var catalog: Catalog
@@ -51,18 +57,24 @@ final class LibraryEngine: ObservableObject {
     var job: LibraryJob? { didSet { jobChanged(started: (oldValue == nil) != (job == nil)) } }
     private var lastJobPublish = Date.distantPast
     private var jobPublishPending = false
+    /// Progress ticks go to `jobMonitor`, which only the progress views observe; the library itself publishes
+    /// only when a job starts or ends (busy changes). Publishing ticks from the library redrew the whole window
+    /// (grid, sidebar, toolbar) 5×/s, which kept the main thread busy on a 3,600-photo NAS library.
+    let jobMonitor = JobMonitor()
     private func jobChanged(started: Bool) {
+        if started { objectWillChange.send(); jobMonitor.job = job; lastJobPublish = Date(); return }
         let now = Date()
-        if started || now.timeIntervalSince(lastJobPublish) > 0.2 {
-            objectWillChange.send(); lastJobPublish = now
+        if now.timeIntervalSince(lastJobPublish) > 0.2 {
+            jobMonitor.job = job; lastJobPublish = now
         } else if !jobPublishPending {
             jobPublishPending = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
                 guard let self else { return }
-                self.jobPublishPending = false; self.lastJobPublish = Date(); self.objectWillChange.send()
+                self.jobPublishPending = false; self.lastJobPublish = Date(); self.jobMonitor.job = self.job
             }
         }
     }
+    private var lastRevisionTick = Date.distantPast
     @Published private(set) var lastJob: LibraryJob?
     @Published private(set) var lastMessage: String?
     var cancelRequested: Bool {
@@ -260,7 +272,8 @@ final class LibraryEngine: ObservableObject {
         job?.index += 1
         job?.current = n
         if let error { job?.failed += 1; log?.warn("Library: \(n): \(error)") }
-        if (job?.index ?? 0) % 25 == 0 { revision += 1 }
+        // Let new thumbnails / results show up as a job goes, but at most every 2 s (each bump redraws the grid).
+        if Date().timeIntervalSince(lastRevisionTick) > 2 { lastRevisionTick = Date(); revision += 1 }
     }
 
     // MARK: Thumbnails
@@ -1117,7 +1130,7 @@ final class LibraryEngine: ObservableObject {
     func summaryJSON() -> [String: Any] {
         let recs = Array(catalog.records.values)
         return ["root": root.path, "photos": recs.count,
-                "thumbnails": recs.filter { ThumbnailCache.exists(root: root, rel: $0.rel) }.count,
+                "thumbnails": memoized("thumbCount") { recs.filter { ThumbnailCache.exists(root: root, rel: $0.rel) }.count },
                 "analyzed": recs.filter { $0.analysis != nil }.count,
                 "best": recs.filter(\.isBest).count, "picks": recs.filter { $0.isPick && !$0.isHidden }.count,
                 "hidden": recs.filter(\.isHidden).count, "edited": recs.filter { !$0.edits.isEmpty }.count,

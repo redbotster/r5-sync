@@ -458,7 +458,7 @@ struct MenuBarContent: View {
             Button("Back up now") { Task { await engine.backupNow() } }
                 .disabled(engine.nasTarget == nil && engine.extraBackups.isEmpty)
         }
-        if let j = library.job { Text("\(j.title) \(j.index)/\(j.total)") }
+        if library.job != nil { JobProgressLine(monitor: library.jobMonitor) }
         Divider()
         Button("Open R5 Sync") { openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true) }.keyboardShortcut("o")
         Button("Open Library") { nav.place = .collection(.all); openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true) }

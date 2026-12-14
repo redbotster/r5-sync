@@ -127,6 +127,7 @@ struct LibraryView: View {
     @State private var anchor: String?
     @State private var showEdit = false
     @State private var showEnhance = false
+    @State private var aiCurateEstimate: (images: Int, usd: Double) = (0, 0)
     @State private var showExport = false
     @State private var confirmAICurate = false
     enum AlbumTarget: Identifiable { case photos, nas, google; var id: Self { self } }
@@ -278,7 +279,7 @@ struct LibraryView: View {
         .confirmationDialog("Curate with Claude?", isPresented: $confirmAICurate) {
             Button("Run AI curation") { Task { await library.curate(folder: nav.folder, ai: true) } }
         } message: {
-            let e = library.aiCurateEstimate(folder: nav.folder)
+            let e = aiCurateEstimate
             Text(String(format: "Claude reviews %d photos: a second opinion on hidden frames, ranking inside each burst, and the best of the set. Estimated cost up to $%.2f.", e.images, e.usd))
         }
     }
@@ -399,7 +400,7 @@ struct LibraryView: View {
         ToolbarItemGroup(placement: .primaryAction) {
             Menu {
                 Button("Curate on this Mac (free)") { Task { await library.curate(folder: nav.folder, ai: false) } }
-                Button("Curate with Claude…") { confirmAICurate = true }.disabled(!ClaudeClient.isConfigured)
+                Button("Curate with Claude…") { aiCurateEstimate = library.aiCurateEstimate(folder: nav.folder); confirmAICurate = true }.disabled(!ClaudeClient.isConfigured)
                 Divider()
                 Button("Caption & keyword with Claude") { Task { await library.describe(rels: targetRels(list)) } }
                     .disabled(!ClaudeClient.isConfigured)
@@ -434,7 +435,7 @@ struct LibraryView: View {
                 Button("Copy to NAS album…") { albumTarget = .nas; albumName = defaultAlbumName }
                 Button("Upload to Google Photos album…") { albumTarget = .google; albumName = defaultAlbumName }
                 Divider()
-                ShareLink(items: targetRels(list).prefix(200).map { library.shareURL($0) }) {
+                ShareLink(items: (nav.selection.isEmpty ? list.prefix(200).map(\.rel) : Array(targetRels(list).prefix(200))).map { library.shareURL($0) }) {
                     Text("Share (AirDrop, Messages, Mail)…")
                 }
             } label: { Label("Share", systemImage: "square.and.arrow.up") }

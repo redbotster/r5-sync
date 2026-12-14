@@ -267,16 +267,8 @@ struct Sidebar: View {
 
     /// Always-visible progress of whatever is running, wherever you are.
     @ViewBuilder private var activity: some View {
-        if let job = library.job {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(job.title).font(.caption).lineLimit(1)
-                HStack {
-                    ProgressView(value: Double(job.index), total: Double(max(job.total, 1))).controlSize(.small)
-                    Button { library.cancel() } label: { Image(systemName: "xmark.circle.fill") }
-                        .buttonStyle(.borderless).help("Cancel")
-                }
-            }
-            .padding(10).background(.bar)
+        if library.job != nil {
+            JobProgressView(monitor: library.jobMonitor) { library.cancel() }
         } else if engine.syncing {
             VStack(alignment: .leading, spacing: 4) {
                 Text("\(engine.progress.phase == "Downloading" ? "Importing" : engine.progress.phase) \(engine.progress.index) of \(engine.progress.total)").font(.caption).lineLimit(1)
@@ -287,13 +279,17 @@ struct Sidebar: View {
         }
     }
 
+    private static let dayParser: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; f.locale = Locale(identifier: "en_US_POSIX"); return f
+    }()
+    private static let dayFormatter: DateFormatter = {
+        let o = DateFormatter(); o.setLocalizedDateFormatFromTemplate("EEE MMM d yyyy"); return o
+    }()
     static func dayTitle(_ folder: String) -> String {
-        let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"; f.locale = Locale(identifier: "en_US_POSIX")
-        guard let d = f.date(from: folder) else { return folder }
+        guard let d = dayParser.date(from: folder) else { return folder }
         if Calendar.current.isDateInToday(d) { return "Today" }
         if Calendar.current.isDateInYesterday(d) { return "Yesterday" }
-        let o = DateFormatter(); o.setLocalizedDateFormatFromTemplate("EEE MMM d yyyy")
-        return o.string(from: d)
+        return dayFormatter.string(from: d)
     }
 }
 
@@ -497,4 +493,30 @@ struct ShortcutsSheet: View {
         }
         .padding(24).frame(width: 560)
     }
+}
+
+
+/// Sidebar progress bar for the running library job; observes only the job monitor.
+struct JobProgressView: View {
+    @ObservedObject var monitor: JobMonitor
+    let cancel: () -> Void
+    var body: some View {
+        if let job = monitor.job {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(job.title).font(.caption).lineLimit(1)
+                HStack {
+                    ProgressView(value: Double(job.index), total: Double(max(job.total, 1))).controlSize(.small)
+                    Button(action: cancel) { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.borderless).help("Cancel")
+                }
+            }
+            .padding(10).background(.bar)
+        }
+    }
+}
+
+/// One-line job progress for menus.
+struct JobProgressLine: View {
+    @ObservedObject var monitor: JobMonitor
+    var body: some View { if let j = monitor.job { Text("\(j.title) \(j.index)/\(j.total)") } }
 }
