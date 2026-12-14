@@ -141,6 +141,7 @@ struct LibraryView: View {
         }
     }
     @State private var gridWidth: CGFloat = 800
+    @State private var gridController = GridController()
     @FocusState private var gridFocused: Bool
 
     private var allItems: [PhotoRecord] {
@@ -228,7 +229,7 @@ struct LibraryView: View {
                 PhotoViewer(rels: rels.contains(current) ? rels : [current], current: current)
                     .id(nav.place.key + (nav.reviewList == nil ? "" : "#review"))
             } else {
-                grid(list).safeAreaInset(edge: .top, spacing: 0) { VStack(spacing: 0) { personBanner; pendingBanner; elsewhereBanner } }
+                VStack(spacing: 0) { personBanner; pendingBanner; elsewhereBanner; grid(list) }
             }
         }
         .onChange(of: nav.place) { _, _ in library.personMatches = nil }
@@ -478,105 +479,114 @@ struct LibraryView: View {
         let sizes = stackBursts ? stackSizeMap : [:]
         let flat = list.map(\.rel)
         let position = Dictionary(flat.enumerated().map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
-        return ScrollViewReader { proxy in
-            ScrollView {
-                if list.isEmpty { emptyState.padding(.top, 80) }
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: thumbSize, maximum: thumbSize * 1.4), spacing: 4)],
-                          spacing: 4, pinnedViews: multiDay ? [.sectionHeaders] : []) {
-                    ForEach(sections, id: \.key) { section in
-                        let recs = section.items
-                        Section {
-                            ForEach(recs) { r in
-                                let k = Self.stackKey(r)
-                                ThumbCell(record: r, selected: nav.selection.contains(r.rel), size: thumbSize, fill: thumbFill,
-                                          stack: k.flatMap { sizes[$0] }.flatMap { $0 > 1 ? $0 : nil },
-                                          stackOpen: k.map(expanded.contains) ?? false,
-                                          onStack: { toggleStack(r) })
-                                    .id(r.rel)
-                                    .onTapGesture(count: 2) { nav.open(r.rel) }
-                                    .onTapGesture { click(r.rel, in: list) }
-                                    .contextMenu { contextMenu(r) }
-                                    .onAppear { prefetchAround(position[r.rel], in: flat) }
-                            }
-                        } header: {
-                            if multiDay {
-                                HStack(spacing: 8) {
-                                    Text(section.title).font(.headline)
-                                    if let sub = section.subtitle { Text(sub).foregroundStyle(.secondary) }
-                                    Text("\(recs.count)").foregroundStyle(.secondary)
-                                    Spacer()
-                                    if nav.folder == nil { Button("Open shoot") { nav.place = .shoot(section.key) }.buttonStyle(.link) }
-                                }
-                                .padding(.horizontal, 8).padding(.vertical, 6)
-                                .frame(maxWidth: .infinity)
-                                .background(.bar)
-                                .id("section-" + section.key)
-                            }
+        let byRel = Dictionary(list.map { ($0.rel, $0) }, uniquingKeysWith: { a, _ in a })
+        let lib = library, sel = nav.selection, size = thumbSize, fill = thumbFill, open = expanded
+        return Group {
+            if list.isEmpty {
+                emptyState.padding(.top, 80).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            } else {
+                PhotoGrid(
+                    sections: sections.map { PhotoGrid.Section(key: $0.key, rels: $0.items.map(\.rel)) },
+                    thumbSize: size, fill: fill, pinnedHeaders: multiDay,
+                    renderToken: gridRenderToken,
+                    controller: gridController,
+                    cell: { rel in
+                        guard let r = byRel[rel] else { return AnyView(Color.clear) }
+                        let k = Self.stackKey(r)
+                        return AnyView(ThumbCell(record: r, selected: sel.contains(rel), size: size, fill: fill,
+                                                 stack: k.flatMap { sizes[$0] }.flatMap { $0 > 1 ? $0 : nil },
+                                                 stackOpen: k.map(open.contains) ?? false)
+                            .environmentObject(lib))
+                    },
+                    header: { i in
+                        guard i < sections.count, multiDay else { return AnyView(EmptyView()) }
+                        let section = sections[i]
+                        return AnyView(HStack(spacing: 8) {
+                            Text(section.title).font(.headline)
+                            if let sub = section.subtitle { Text(sub).foregroundStyle(.secondary) }
+                            Text("\(section.items.count)").foregroundStyle(.secondary)
+                            Spacer()
+                            if nav.folder == nil { Button("Open shoot") { nav.place = .shoot(section.key) }.buttonStyle(.link) }
                         }
-                    }
-                }
-                .padding(8)
-            }
-            .background(GeometryReader { g in Color.clear.onAppear { gridWidth = g.size.width }
-                .onChange(of: g.size.width) { gridWidth = g.size.width } })
-            .focusable()
-            .focused($gridFocused)
-            .focusEffectDisabled()
-            .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow]) { press in
-                let flat = sections.flatMap { $0.items }.map(\.rel)
-                guard !flat.isEmpty else { return .ignored }
-                let cur = anchor.flatMap { flat.firstIndex(of: $0) } ?? -1
-                let step: Int
-                switch press.key {
-                case .leftArrow: step = -1
-                case .rightArrow: step = 1
-                case .upArrow: step = -columns()
-                default: step = columns()
-                }
-                let next = cur < 0 ? 0 : min(max(cur + step, 0), flat.count - 1)
-                let rel = flat[next]
-                if press.modifiers.contains(.shift), let a = anchor, let ai = flat.firstIndex(of: a) {
-                    nav.selection.formUnion(flat[min(ai, next)...max(ai, next)])
-                } else {
-                    nav.selection = [rel]
-                }
-                anchor = rel
-                withAnimation(.easeOut(duration: 0.15)) { proxy.scrollTo(rel) }
-                return .handled
-            }
-            .onChange(of: nav.jumpToSection) {
-                if let j = nav.jumpToSection { withAnimation { proxy.scrollTo(j, anchor: .top) }; nav.jumpToSection = nil }
-            }
-            .onKeyPress(.return) { if let a = anchor ?? nav.selection.first { nav.open(a) }; return .handled }
-            .onKeyPress(characters: .init(charactersIn: "+=-")) { press in
-                thumbSize = press.characters == "-" ? max(110, thumbSize / 1.25) : min(480, thumbSize * 1.25)
-                return .handled
-            }
-            .onKeyPress(characters: .init(charactersIn: "pxu 012345cs")) { press in
-                let targets = Array(nav.selection)
-                switch press.characters {
-                case "p": library.setFlag(.pick, for: targets)
-                case "x": library.setFlag(.hidden, for: targets)
-                case "u": library.setFlag(.none, for: targets)
-                case "0": library.setRating(nil, for: targets)
-                case "1", "2", "3", "4", "5": library.setRating(Int(press.characters), for: targets)
-                case "c": compareSelection(list)
-                case "s":
-                    if let a = anchor ?? nav.selection.first, let r = library.catalog[a] {
-                        if !stackBursts { stackBursts = true; expanded = [] }
-                        toggleStack(r)
-                    }
-                case " ": if let first = anchor ?? nav.selection.first { nav.open(first) }
-                default: return .ignored
-                }
-                return .handled
-            }
-            .onKeyPress(.escape) { nav.selection = []; return .handled }
-            .onAppear {
-                gridFocused = true
-                if let a = nav.selection.first { anchor = a; proxy.scrollTo(a, anchor: .center) }
+                        .padding(.horizontal, 8).padding(.vertical, 6)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(.bar))
+                    },
+                    menu: { rel in byRel[rel].map { menuItems($0) } ?? [] },
+                    onClick: { rel, count in
+                        if count >= 2 { nav.open(rel) }
+                        else if count == 1 { click(rel, in: list) }
+                        else if !nav.selection.contains(rel) { nav.selection = [rel]; anchor = rel }   // right-click
+                    },
+                    onStackClick: { rel in
+                        guard let r = byRel[rel], let k = Self.stackKey(r), (sizes[k] ?? 0) > 1 else { return false }
+                        toggleStack(r); return true
+                    },
+                    onKey: { e in handleKey(e, sections: sections, list: list) },
+                    onWillDisplay: { rel in prefetchAround(position[rel], in: flat) },
+                    onWidth: { w in gridWidth = w }
+                )
             }
         }
+        .onChange(of: nav.jumpToSection) {
+            if let j = nav.jumpToSection { gridController.scrollToSection(String(j.dropFirst("section-".count))); nav.jumpToSection = nil }
+        }
+        .onAppear {
+            if let a = nav.selection.first { anchor = a; DispatchQueue.main.async { gridController.scrollTo(a, center: true) } }
+        }
+    }
+
+    /// What changes a cell's look without changing which photos are listed.
+    private var gridRenderToken: Int {
+        var h = Hasher()
+        h.combine(library.revision); h.combine(nav.selection); h.combine(expanded); h.combine(stackBursts)
+        return h.finalize()
+    }
+
+    /// Grid keyboard: arrows move (⇧ extends), Return/Space open, P X U 0–5 flag and rate, C compare, S burst,
+    /// + − size, Esc clears the selection.
+    private func handleKey(_ e: NSEvent, sections: [GridSection], list: [PhotoRecord]) -> Bool {
+        let mods = e.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if mods.contains(.command) || mods.contains(.control) || mods.contains(.option) { return false }
+        let flat = sections.flatMap { $0.items }.map(\.rel)
+        switch e.keyCode {
+        case 123, 124, 125, 126:   // ← → ↓ ↑
+            guard !flat.isEmpty else { return false }
+            let cur = anchor.flatMap { flat.firstIndex(of: $0) } ?? -1
+            let step = e.keyCode == 123 ? -1 : e.keyCode == 124 ? 1 : e.keyCode == 126 ? -columns() : columns()
+            let next = cur < 0 ? 0 : min(max(cur + step, 0), flat.count - 1)
+            let rel = flat[next]
+            if mods.contains(.shift), let a = anchor, let ai = flat.firstIndex(of: a) {
+                nav.selection.formUnion(flat[min(ai, next)...max(ai, next)])
+            } else {
+                nav.selection = [rel]
+            }
+            anchor = rel
+            gridController.scrollTo(rel)
+            return true
+        case 36, 76: if let a = anchor ?? nav.selection.first { nav.open(a) }; return true     // Return
+        case 53: nav.selection = []; return true                                               // Esc
+        default: break
+        }
+        let targets = Array(nav.selection)
+        switch e.charactersIgnoringModifiers?.lowercased() {
+        case "+", "=": thumbSize = min(480, thumbSize * 1.25)
+        case "-", "_": thumbSize = max(110, thumbSize / 1.25)
+        case "p": library.setFlag(.pick, for: targets)
+        case "x": library.setFlag(.hidden, for: targets)
+        case "u": library.setFlag(.none, for: targets)
+        case "0": library.setRating(nil, for: targets)
+        case let c? where ["1", "2", "3", "4", "5"].contains(c): library.setRating(Int(c), for: targets)
+        case "c": compareSelection(list)
+        case "s":
+            if let a = anchor ?? nav.selection.first, let r = library.catalog[a] {
+                if !stackBursts { stackBursts = true; expanded = [] }
+                toggleStack(r)
+            }
+        case " ": if let first = anchor ?? nav.selection.first { nav.open(first) }
+        default: return false
+        }
+        return true
     }
 
     private static let timeFormatter: DateFormatter = { let f = DateFormatter(); f.timeStyle = .short; return f }()
@@ -652,50 +662,54 @@ struct LibraryView: View {
         nav.viewer = first
     }
 
-    @ViewBuilder
-    private func contextMenu(_ r: PhotoRecord) -> some View {
+    private func menuItems(_ r: PhotoRecord) -> [GridMenuItem] {
         let targets = nav.selection.contains(r.rel) ? Array(nav.selection) : [r.rel]
-        Button("Open") { nav.open(r.rel) }
-        if nav.folder == nil { Button("Go to Shoot") { nav.place = .shoot(r.folder); nav.selection = [r.rel] } }
-        Divider()
-        Button("Pick (P)") { library.setFlag(.pick, for: targets) }
-        Button("Hide (X)") { library.setFlag(.hidden, for: targets) }
-        Button("Clear flag (U)") { library.setFlag(.none, for: targets) }
-        Menu("Rating") {
-            ForEach(1...5, id: \.self) { n in Button(String(repeating: "★", count: n)) { library.setRating(n, for: targets) } }
-            Button("No rating") { library.setRating(nil, for: targets) }
-        }
-        if (2...4).contains(targets.count) { Button("Compare (C)") { nav.compare = targets } }
+        var m: [GridMenuItem] = [.action("Open") { nav.open(r.rel) }]
+        if nav.folder == nil { m.append(.action("Go to Shoot") { nav.place = .shoot(r.folder); nav.selection = [r.rel] }) }
+        m.append(.separator)
+        m.append(.action("Pick (P)") { library.setFlag(.pick, for: targets) })
+        m.append(.action("Hide (X)") { library.setFlag(.hidden, for: targets) })
+        m.append(.action("Clear flag (U)") { library.setFlag(.none, for: targets) })
+        m.append(.submenu("Rating", (1...5).map { n in .action(String(repeating: "★", count: n)) { library.setRating(n, for: targets) } }
+                          + [.action("No rating") { library.setRating(nil, for: targets) }]))
+        if (2...4).contains(targets.count) { m.append(.action("Compare (C)") { nav.compare = targets }) }
         if targets.count == 1 && !r.isVideo {
-            Button("Photos of This Person") { Task { _ = await library.findPerson(in: r.rel) } }
+            m.append(.action("Photos of This Person") { Task { _ = await library.findPerson(in: r.rel) } })
         }
         if let k = Self.stackKey(r), (stackSizeMap[k] ?? 0) > 1 {
-            Button(expanded.contains(k) || !stackBursts ? "Collapse burst (S)" : "Expand burst (S)") {
+            m.append(.action(expanded.contains(k) || !stackBursts ? "Collapse burst (S)" : "Expand burst (S)") {
                 if !stackBursts { stackBursts = true; expanded = [] } else { toggleStack(r) }
-            }
+            })
         }
-        Divider()
-        Button("AI Edit…") { nav.selection = Set(targets); showEdit = true }
-        Button("Enhance (restore)…") { nav.selection = Set(targets); showEnhance = true }
+        m.append(.separator)
+        m.append(.action("AI Edit…") { nav.selection = Set(targets); showEdit = true })
+        m.append(.action("Enhance (restore)…") { nav.selection = Set(targets); showEnhance = true })
         if targets.count == 1 && !r.isVideo {
             if r.scene != nil {
-                Button("AI Edit This Scene (best frame → all, ≈ $0.05)") {
+                m.append(.action("AI Edit This Scene (best frame → all, ≈ $0.05)", enabled: ClaudeClient.isConfigured && !library.busy) {
                     var o = AIEditOptions(); o.preset = "Natural pro"
                     Task { await library.aiEditScene(of: r.rel, options: o) }
-                }.disabled(!ClaudeClient.isConfigured || library.busy)
+                })
             }
-            Button("Try 3 Looks…") { looksFor = LooksTarget(rel: r.rel) }.disabled(!ClaudeClient.isConfigured || library.busy)
+            m.append(.action("Try 3 Looks…", enabled: ClaudeClient.isConfigured && !library.busy) { looksFor = LooksTarget(rel: r.rel) })
         }
         if let rc = library.copiedRecipe {
-            Button("Paste Edit Settings to \(targets.count) (free)  ⇧⌘V") { Task { await library.applyRecipe(rc, to: targets) } }
+            m.append(.action("Paste Edit Settings to \(targets.count) (free)  ⇧⌘V") { Task { await library.applyRecipe(rc, to: targets) } })
         }
         if let e = r.edits.last(where: { !Catalog.isVideo($0) }) {
-            Button("Copy Edit Settings  ⇧⌘C") { library.copiedRecipe = library.recipe(forEdit: e) }
+            m.append(.action("Copy Edit Settings  ⇧⌘C") { library.copiedRecipe = library.recipe(forEdit: e) })
         }
-        Button("Export…") { nav.selection = Set(targets); showExport = true }
-        Divider()
-        Button("Show original in Finder") { NSWorkspace.shared.activateFileViewerSelecting([library.originalURL(r.rel)]) }
-        OpenWithMenu(url: library.shareURL(r.rel))
+        m.append(.action("Export…") { nav.selection = Set(targets); showExport = true })
+        m.append(.separator)
+        m.append(.action("Show original in Finder") { NSWorkspace.shared.activateFileViewerSelecting([library.originalURL(r.rel)]) })
+        let url = library.shareURL(r.rel)
+        let apps = NSWorkspace.shared.urlsForApplications(toOpen: url)
+        m.append(.submenu("Open With", apps.isEmpty ? [.action("No apps found", enabled: false) {}] : apps.map { app in
+            .action(FileManager.default.displayName(atPath: app.path).replacingOccurrences(of: ".app", with: "")) {
+                NSWorkspace.shared.open([url], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
+            }
+        }))
+        return m
     }
 }
 
@@ -743,14 +757,15 @@ struct ThumbCell: View {
                             Label("\(n)", systemImage: stackOpen ? "rectangle.stack.badge.minus" : "rectangle.stack")
                                 .font(.caption2.weight(.semibold)).foregroundStyle(.white)
                                 .padding(.horizontal, 6).padding(.vertical, 2).background(.black.opacity(0.65), in: Capsule())
-                        }.buttonStyle(.plain).help(stackOpen ? "Collapse this burst (S)" : "\(n) similar frames: show them all (S)")
+                        }.buttonStyle(.plain)
                     }
                 }
                 .padding(5)
             }
             .overlay(RoundedRectangle(cornerRadius: 5).stroke(selected ? Color.accentColor : .clear, lineWidth: 3).padding(-2))
             .contentShape(Rectangle())
-            .help(tooltip)
+            // No .help() tooltips on cells or badges: every tooltip is a tracking area that AppKit re-hit-tests on
+            // each scroll frame, which took ~85% of the frame time on a 3,600-photo grid. Details live in the viewer.
     }
 
     private var tooltip: String {
@@ -765,6 +780,7 @@ struct ThumbCell: View {
     private func badge(_ symbol: String, _ color: Color, _ help: String) -> some View {
         Image(systemName: symbol).font(.caption2.weight(.bold)).foregroundStyle(color)
             .padding(4).background(.black.opacity(0.6), in: Circle())
-            .help(help)
+            .accessibilityLabel(help)
     }
 }
+

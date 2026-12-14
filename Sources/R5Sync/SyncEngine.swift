@@ -650,8 +650,10 @@ final class SyncEngine: NSObject, ObservableObject, ICDeviceBrowserDelegate {
                         let base = (f.name as NSString).deletingPathExtension, ext = (f.name as NSString).pathExtension
                         for n in 1...5 {
                             let name = n == 1 ? f.name : "\(base) (\(n))" + (ext.isEmpty ? "" : ".\(ext)")
-                            guard let a = try? fm.attributesOfItem(atPath: root.appendingPathComponent(day + name).path) else { return false }
-                            if (a[.size] as? NSNumber)?.int64Value == f.size { return true }
+                            // stat() only: attributesOfItem also lists extended attributes, one extra SMB round trip per file.
+                            var sb = stat()
+                            guard stat(root.appendingPathComponent(day + name).path, &sb) == 0 else { return false }
+                            if Int64(sb.st_size) == f.size { return true }
                         }
                         return false
                     }

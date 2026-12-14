@@ -589,6 +589,12 @@ extension ControlServer {
             if let sh = obj["sheet"] as? String { NotificationCenter.default.post(name: .r5ViewerCommand, object: "sheet:" + sh) }
             if let st = obj["step"] as? Int { NotificationCenter.default.post(name: .r5ViewerCommand, object: "step:\(st)") }
             if let st = obj["stack"] as? Bool { SyncEngine.defaults.set(st, forKey: "stackBursts") }
+            if let px = obj["scroll_test"] as? Int {
+                // Scrolls the largest scroll view in the main window by `px` points over ~`frames` display frames and
+                // reports how long each step took on the main thread (a scroll-smoothness benchmark for agents).
+                let frames = obj["frames"] as? Int ?? 120
+                return (200, DeferredReply { await ScrollBench.run(pixels: px, frames: frames) })
+            }
             if let path = obj["snapshot"] as? String {
                 // One PNG per visible window (main window first, then sheets/panels): path, path-1, path-2…
                 var saved: [String] = []
@@ -694,4 +700,47 @@ extension Notification.Name {
     /// Object: a library-relative path to open in the viewer, or nil to close it.
     static let r5OpenPhoto = Notification.Name("r5OpenPhoto")
     static let r5ViewerCommand = Notification.Name("r5ViewerCommand")
+}
+
+
+@MainActor
+enum ScrollBench {
+    static func run(pixels: Int, frames: Int) async -> (Int, Any) {
+        guard let win = NSApp.windows.first(where: { $0.isVisible && $0.title == "R5 Sync" }) ?? NSApp.mainWindow,
+              let root = win.contentView else { return (400, ["error": "No window"]) }
+        var best: NSScrollView?
+        func walk(_ v: NSView) {
+            if let s = v as? NSScrollView, (s.documentView?.frame.height ?? 0) > (best?.documentView?.frame.height ?? 0) { best = s }
+            v.subviews.forEach(walk)
+        }
+        walk(root)
+        guard let sv = best else { return (400, ["error": "No scroll view"]) }
+        let clip = sv.contentView
+        let step = CGFloat(pixels) / CGFloat(max(frames, 1))
+        var times: [Double] = []
+        let start = Date()
+        for _ in 0..<frames {
+            let t = Date()
+            var o = clip.bounds.origin
+            o.y = min(max(0, o.y + step), max(0, (sv.documentView?.frame.height ?? 0) - clip.bounds.height))
+            clip.scroll(to: o); sv.reflectScrolledClipView(clip)
+            win.displayIfNeeded()
+            CATransaction.flush()
+            times.append(Date().timeIntervalSince(t) * 1000)
+            try? await Task.sleep(nanoseconds: 16_000_000)
+        }
+        let sorted = times.sorted()
+        func pct(_ p: Double) -> Double { sorted.isEmpty ? 0 : (sorted[min(sorted.count - 1, Int(Double(sorted.count) * p))] * 10).rounded() / 10 }
+        let avg: Double = times.reduce(0, +) / Double(max(times.count, 1))
+        let slow: Int = times.filter { $0 > 16.7 }.count
+        let total: Double = Date().timeIntervalSince(start)
+        var out: [String: Any] = ["frames": times.count]
+        out["avg_ms"] = (avg * 10).rounded() / 10
+        out["p50_ms"] = pct(0.5); out["p90_ms"] = pct(0.9); out["max_ms"] = pct(1.0)
+        out["over_16ms"] = slow
+        out["total_s"] = (total * 100).rounded() / 100
+        out["offset"] = Double(clip.bounds.origin.y)
+        out["content_height"] = Double(sv.documentView?.frame.height ?? 0)
+        return (200, out)
+    }
 }
